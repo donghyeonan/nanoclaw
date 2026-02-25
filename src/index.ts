@@ -8,8 +8,11 @@ import {
   IDLE_TIMEOUT,
   MAIN_GROUP_FOLDER,
   POLL_INTERVAL,
+  TELEGRAM_BOT_TOKEN,
+  TELEGRAM_ONLY,
   TRIGGER_PATTERN,
 } from './config.js';
+import { TelegramChannel } from './channels/telegram.js';
 import { WhatsAppChannel } from './channels/whatsapp.js';
 import {
   ContainerOutput,
@@ -18,9 +21,12 @@ import {
   writeTasksSnapshot,
 } from './container-runner.js';
 import {
-  cleanupOrphans,
-  ensureContainerRuntimeRunning,
-} from './container-runtime.js';
+  buildContextPack,
+  ContextPackStatus,
+  getContextPackStatus,
+  refreshContextPack,
+} from './context-pack.js';
+import { cleanupOrphans, ensureContainerRuntimeRunning } from './container-runtime.js';
 import {
   clearPendingProviderSwitch,
   getAllChats,
@@ -65,7 +71,7 @@ let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
 let messageLoopRunning = false;
 
-let whatsapp: WhatsAppChannel;
+let whatsapp: WhatsAppChannel | undefined;
 const channels: Channel[] = [];
 const queue = new GroupQueue();
 
@@ -85,6 +91,66 @@ function isEvidenceRequest(text: string): boolean {
 
 function isFallbackApproval(text: string): boolean {
   return FALLBACK_APPROVAL_PATTERN.test(text.trim());
+}
+
+function stripTriggerPrefix(text: string): string {
+  return text.replace(TRIGGER_PATTERN, '').trim();
+}
+
+function parseContextPackCommand(text: string): 'status' | 'refresh' | null {
+  const normalized = stripTriggerPrefix(text).toLowerCase();
+  if (normalized === 'lh context status') return 'status';
+  if (normalized === 'lh context refresh') return 'refresh';
+  return null;
+}
+
+function isTrainingDecisionPrompt(text: string): boolean {
+  const normalized = text.toLowerCase();
+  return (
+    /\blh\s+workout\b/.test(normalized) ||
+    /bench|squat|deadlift|overhead press|rir|form|pain|load|중량|세트|반복|운동/.test(normalized)
+  );
+}
+
+function formatContextPackStatusReply(status: ContextPackStatus): string {
+  const lines: string[] = [
+    `Context pack status: ${status.enabled ? 'enabled' : 'disabled'}`,
+    `budget chars: ${status.usedChars}/${status.budgetChars}`,
+    `layers chars: principles=${status.layerChars.principles}, state=${status.layerChars.state}, recent=${status.layerChars.recent}, evidence=${status.layerChars.evidence}`,
+    `state valid: ${status.stateValid ? 'yes' : 'no'}`,
+    'files:',
+  ];
+  for (const file of status.files) {
+    lines.push(`- ${file.file}: ${file.bytes} bytes, updated=${file.updatedAt || 'n/a'}`);
+  }
+  if (status.diagnostics.length > 0) {
+    lines.push('diagnostics:');
+    for (const diag of status.diagnostics.slice(0, 5)) {
+      lines.push(`- ${diag}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function formatContextPackRefreshReply(args: {
+  generationId: string;
+  recentCount: number;
+  evidenceCount: number;
+  diagnostics: string[];
+}): string {
+  const lines: string[] = [
+    'Context pack refresh completed.',
+    `generation: ${args.generationId}`,
+    `recent entries: ${args.recentCount}`,
+    `evidence items: ${args.evidenceCount}`,
+  ];
+  if (args.diagnostics.length > 0) {
+    lines.push('diagnostics:');
+    for (const diag of args.diagnostics.slice(0, 5)) {
+      lines.push(`- ${diag}`);
+    }
+  }
+  return lines.join('\n');
 }
 
 function normalizeProvider(
@@ -354,6 +420,29 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   }
 
   const latestUserText = missedMessages[missedMessages.length - 1].content.trim();
+  const contextPackCommand = parseContextPackCommand(latestUserText);
+  if (contextPackCommand) {
+    lastAgentTimestamp[chatJid] =
+      missedMessages[missedMessages.length - 1].timestamp;
+    saveState();
+    if (contextPackCommand === 'refresh') {
+      const refresh = refreshContextPack(group.folder);
+      await channel.sendMessage(
+        chatJid,
+        formatContextPackRefreshReply({
+          generationId: refresh.generationId,
+          recentCount: refresh.recentCount,
+          evidenceCount: refresh.evidenceCount,
+          diagnostics: refresh.diagnostics,
+        }),
+      );
+      return true;
+    }
+    const status = getContextPackStatus(group.folder);
+    await channel.sendMessage(chatJid, formatContextPackStatusReply(status));
+    return true;
+  }
+
   if (isEvidenceRequest(latestUserText)) {
     lastAgentTimestamp[chatJid] =
       missedMessages[missedMessages.length - 1].timestamp;
@@ -382,7 +471,27 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   }
 
   const basePrompt = approvedPromptOverride || formatMessages(missedMessages);
+  const contextPack = approvedPromptOverride
+    ? {
+      context: '',
+      diagnostics: [] as string[],
+      stateValid: true,
+    }
+    : buildContextPack(group.folder, basePrompt);
   const evidenceContext = approvedPromptOverride ? '' : buildEvidenceContext(basePrompt);
+  const forceHoldForInvalidState =
+    !approvedPromptOverride &&
+    !contextPack.stateValid &&
+    isTrainingDecisionPrompt(basePrompt);
+  if (contextPack.diagnostics.length > 0) {
+    logger.debug(
+      {
+        group: group.name,
+        diagnostics: contextPack.diagnostics,
+      },
+      'Context pack diagnostics',
+    );
+  }
   const causeEffectPolicy = [
     '<answer_policy>',
     '- Explain recommendations in cause -> mechanism/logical link -> action order.',
@@ -391,7 +500,22 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
     '{"cause_effect":"...","evidence":[{"title":"...","url":"...","pmid":"...","source":"...","publishedAt":"...","snippet":"..."}]}',
     '</answer_policy>',
   ].join('\n');
-  const prompt = approvedPromptOverride || [basePrompt, evidenceContext, causeEffectPolicy]
+  const safetyOverride = forceHoldForInvalidState
+    ? [
+      '<safety_override>',
+      '- Context state is invalid for progression decisions.',
+      '- Do NOT increase load today.',
+      '- Output HOLD as load decision and request state refresh.',
+      '</safety_override>',
+    ].join('\n')
+    : '';
+  const prompt = approvedPromptOverride || [
+    basePrompt,
+    contextPack.context,
+    evidenceContext,
+    causeEffectPolicy,
+    safetyOverride,
+  ]
     .filter((v) => !!v)
     .join('\n\n');
 
@@ -766,10 +890,26 @@ async function main(): Promise<void> {
     registeredGroups: () => registeredGroups,
   };
 
+  if (TELEGRAM_ONLY && !TELEGRAM_BOT_TOKEN) {
+    throw new Error('TELEGRAM_ONLY=true requires TELEGRAM_BOT_TOKEN in .env');
+  }
+
   // Create and connect channels
-  whatsapp = new WhatsAppChannel(channelOpts);
-  channels.push(whatsapp);
-  await whatsapp.connect();
+  if (!TELEGRAM_ONLY) {
+    whatsapp = new WhatsAppChannel(channelOpts);
+    channels.push(whatsapp);
+    await whatsapp.connect();
+  }
+  if (TELEGRAM_BOT_TOKEN) {
+    const telegram = new TelegramChannel(TELEGRAM_BOT_TOKEN, channelOpts);
+    channels.push(telegram);
+    await telegram.connect();
+  }
+  if (channels.length === 0) {
+    throw new Error(
+      'No channels configured. Set TELEGRAM_BOT_TOKEN or disable TELEGRAM_ONLY.',
+    );
+  }
 
   // Start subsystems (independently of connection handler)
   startSchedulerLoop({

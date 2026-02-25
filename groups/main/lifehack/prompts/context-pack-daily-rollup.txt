@@ -1,0 +1,29 @@
+You are running the daily Context Pack compaction for LifeHack.
+
+Goal:
+- Rebuild compacted context layers while preserving raw logs.
+
+Requirements:
+1) Maintain these files under /workspace/group/context-pack:
+- principles.md (advisory)
+- state.json (authoritative)
+- recent.ndjson (authoritative deltas)
+- evidence-index.json (authoritative citations)
+
+2) Source inputs (read-only):
+- /workspace/group/lifehack/state.json
+- /workspace/group/lifehack/logs/checkins.ndjson
+- /workspace/group/lifehack/training_plan.json
+- /workspace/group/lifehack/reports/
+
+3) Rebuild policy:
+- Do not edit raw logs.
+- Keep recent.ndjson to last 14 days and up to 120 entries.
+- Deduplicate evidence by (url or pmid), max 80 items.
+- Add generation_id and updated_at to JSON layers.
+- If malformed source line exists, skip it and continue.
+
+4) Output:
+- Write compacted files atomically.
+- Send short completion report with:
+  generation id, recent count, evidence count, warnings count.

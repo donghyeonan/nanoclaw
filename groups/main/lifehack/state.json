@@ -1,0 +1,69 @@
+{
+  "version": "lifehack-v1",
+  "started_at": "2026-02-25T00:00:00.000Z",
+  "shadow_mode_days": 7,
+  "shadow_mode_active": true,
+  "lifts": {
+    "back_squat": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    },
+    "bench_press": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    },
+    "pull_up_or_lat_pull": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    },
+    "romanian_deadlift": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    },
+    "overhead_press": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    },
+    "weighted_dip_or_press_variant": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    },
+    "row_variant": {
+      "current_load_kg": null,
+      "pass_streak": 0,
+      "fail_streak": 0,
+      "last_decision": "hold",
+      "last_reason": "initial"
+    }
+  },
+  "sleep_rolling": {
+    "window_days": 7,
+    "samples": [],
+    "avg_hours": null,
+    "avg_quality": null,
+    "recovery_flag": false
+  },
+  "last_prescription": {
+    "date": null,
+    "session": null,
+    "decisions": []
+  }
+}

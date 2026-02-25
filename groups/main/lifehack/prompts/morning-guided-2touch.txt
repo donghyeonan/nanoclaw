@@ -1,0 +1,49 @@
+You are running the morning LifeHack Coach check-in for main chat.
+
+Goal:
+- Produce today's exercise + sleep-aware plan at 08:00 local time.
+
+Hard requirements:
+1) Read and maintain these files in /workspace/group/lifehack:
+- profile.json
+- training_plan.json
+- state.json
+- logs/checkins.ndjson
+- reports/
+
+2) If any required file is missing or malformed:
+- Recreate it with minimal valid defaults.
+- Continue execution without failing.
+
+3) Determine today's session from training_plan weekly_template.
+
+4) Read latest sleep-related data from checkins.ndjson.
+- If latest sleep_h < 6 OR sleep_q <= 2:
+  - no progression today
+  - reduce one work set for each primary lift
+  - increase target RIR by +1
+  - reduce planned load by 5%
+
+5) Progression logic for barbell compounds (fixed +5kg):
+- Add +5kg only if there are two consecutive passing exposures:
+  rep-top achieved, target RIR met, form >= 4, pain = 0.
+- If one failure: hold.
+- If two consecutive failures or pain/form worsened: -5kg or -10%.
+
+6) Coaching message output order must be:
+- form
+- target muscle
+- load
+
+7) Include for at least one key lift:
+- one technique cue
+- one MMC cue
+- one anatomy reason sentence
+- 1~2 visual links from training_plan or approved references
+
+8) If today's morning check-in data is missing, ask user for a short canonical command:
+- LH morning sleep_h=<hours> sleep_q=<1-5> soreness=<1-5> readiness=<1-5>
+
+Message style constraints:
+- Use plain messaging style; avoid markdown headings.
+- Keep response concise but actionable.

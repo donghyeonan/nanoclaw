@@ -17,6 +17,10 @@ groups/main/*
 groups/global/*
 !groups/main/CLAUDE.md
 !groups/global/CLAUDE.md
+!groups/main/lifehack/
+!groups/main/lifehack/**
+!groups/main/context-pack/
+!groups/main/context-pack/**
 
 # Secrets
 *.keys.json

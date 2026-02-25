@@ -38,6 +38,65 @@ For migrating to a different Mac server, see the deployment runbook:
 
 For installed-skill usage templates, see:
 - [docs/SKILL_TEMPLATES.md](docs/SKILL_TEMPLATES.md)
+- [docs/LIFEHACK_COACH_V1.md](docs/LIFEHACK_COACH_V1.md) for Exercise+Sleep guided loop setup
+
+### Telegram-only setup (manual path)
+
+If you run Telegram as the only channel, configure `.env` and setup steps like this:
+
+```bash
+TELEGRAM_BOT_TOKEN=<YOUR_BOT_TOKEN>
+TELEGRAM_ONLY=true
+```
+
+```bash
+npm run setup -- --step telegram-auth
+npm run setup -- --step register -- --jid "tg:<CHAT_ID>" --name "Main" --trigger "@Andy" --folder "main" --no-trigger-required --assistant-name "Andy"
+npm run setup -- --step service
+npm run setup -- --step verify
+```
+
+Get `<CHAT_ID>` by sending `/chatid` to your Telegram bot.
+For group chats, disable BotFather **Group Privacy** so the bot can process non-command messages.
+
+### LifeHack Coach v1 (Exercise+Sleep)
+
+LifeHack Coach v1 uses two guided check-ins per day:
+- 08:00 morning plan
+- 21:30 evening review
+
+Install the scheduled tasks:
+
+```bash
+npm run lifehack:install-tasks -- --jid "tg:<CHAT_ID>"
+```
+
+This installs:
+- morning plan (08:00)
+- evening review (21:30)
+- context-pack daily compaction (02:15)
+- context-pack weekly rollup (Sun 21:45)
+
+Use plain text commands in chat (no slash command):
+
+```text
+LH morning sleep_h=6.8 sleep_q=3 soreness=2 readiness=4
+LH workout lift=bench_press load=80 sets=3 reps=6,6,5 rir=1 form=4 pain=0
+LH evening caffeine_cutoff=15:00 stress=3 winddown=done
+LH plan
+LH review week
+LH context status
+LH context refresh
+```
+
+Context-pack tuning flags (optional):
+
+```bash
+CONTEXT_PACK_ENABLED=true
+CONTEXT_PACK_NOMINAL_TOKEN_BUDGET=1400
+CONTEXT_PACK_SAFETY_FACTOR=0.7
+CONTEXT_PACK_RECENT_TTL_DAYS=14
+```
 
 ## Philosophy
 
@@ -127,7 +186,7 @@ Skills we'd like to see:
 ## Architecture
 
 ```
-WhatsApp (baileys) --> SQLite --> Polling loop --> Container (Claude Agent SDK) --> Response
+Channel (WhatsApp/Telegram) --> SQLite --> Polling loop --> Container (Claude Agent SDK) --> Response
 ```
 
 Single Node.js process. Agents execute in isolated Linux containers with filesystem isolation. Only mounted directories are accessible. Per-group message queue with concurrency control. IPC via filesystem.
@@ -135,6 +194,7 @@ Single Node.js process. Agents execute in isolated Linux containers with filesys
 Key files:
 - `src/index.ts` - Orchestrator: state, message loop, agent invocation
 - `src/channels/whatsapp.ts` - WhatsApp connection, auth, send/receive
+- `src/channels/telegram.ts` - Telegram connection, auth, send/receive
 - `src/ipc.ts` - IPC watcher and task processing
 - `src/router.ts` - Message formatting and outbound routing
 - `src/group-queue.ts` - Per-group queue with global concurrency limit

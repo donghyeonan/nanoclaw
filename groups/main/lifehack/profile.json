@@ -1,0 +1,26 @@
+{
+  "version": "lifehack-v1",
+  "language": "ko-KR",
+  "timezone": "system",
+  "user_profile": {
+    "training_experience": "intermediate",
+    "injury_watchlist": [],
+    "sleep_goal_hours": 7.5,
+    "default_caffeine_cutoff": "15:00"
+  },
+  "goals": [
+    "Increase strength with fixed +5kg progression gates",
+    "Improve exercise execution quality and consistency",
+    "Improve sleep quality and recovery readiness"
+  ],
+  "coaching_preferences": {
+    "response_order": [
+      "form",
+      "target_muscle",
+      "load"
+    ],
+    "visual_mode": "linked_visuals",
+    "include_anatomy_reason": true,
+    "include_mmc_cue": true
+  }
+}

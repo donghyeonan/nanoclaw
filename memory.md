@@ -7,6 +7,8 @@ Update when decisions become long-lived and likely to matter in future tasks.
 
 - Build NanoBot as a practical personal coach assistant (sleep, exercise, nutrition).
 - Prioritize evidence-based responses and operational reliability.
+- Exercise coaching default (program docs): fixed `+5kg` progression for primary barbell compounds, gated by two-session pass criteria (rep/RIR/technique) and form-first safety rollback.
+- LifeHack v1 operational loop: Exercise+Sleep dual coaching with guided 2-touch cadence (08:00 plan, 21:30 review), hybrid chat input, and file-backed state/logs.
 
 ## Architecture Decisions (Current)
 
@@ -23,6 +25,15 @@ Update when decisions become long-lived and likely to matter in future tasks.
 4. Evidence policy:
    - Use `reference/*.md` + literature/web traces
    - Keep source traceability available for follow-up requests
+5. Channel policy:
+   - Current deployment default: `Telegram-only` (`TELEGRAM_ONLY=true`)
+   - Keep WhatsApp integration in code as optional compatibility path
+6. Context continuity policy:
+   - Runtime injects `groups/{group}/context-pack/*` into prompts for all providers.
+   - Layer order: `principles -> state -> recent -> evidence`.
+   - Enforce strict char budget with relevance filtering and stale-entry TTL.
+   - JSON layers are authoritative; markdown layer is advisory.
+   - If context-pack state is invalid during training decisions, force conservative `hold` guidance.
 
 ## Deployment Defaults
 
@@ -30,7 +41,7 @@ Update when decisions become long-lived and likely to matter in future tasks.
 2. Server target: macOS + launchd.
 3. Container runtime default: Docker.
 4. Cutover rule:
-   - Stop old Mac instance before starting new server instance with the same WhatsApp account.
+   - Stop old Mac instance before starting new server instance with the same Telegram bot token (or same WhatsApp account in mixed mode).
 
 ## Operations Checklist (High-level)
 
@@ -45,6 +56,13 @@ Update when decisions become long-lived and likely to matter in future tasks.
 2. Keep behavior changes explicit and documented.
 3. Prefer small, understandable, testable changes.
 
+## Context Continuity Defaults
+
+1. Maintain `handoff.md` in English with two sections: `Operating Notes` and `Active Work`.
+2. Use event-driven progress entries (`DEC`, `BLK`, `NXT`, `REV`) and keep each entry to one or two lines.
+3. Keep transient execution notes in `handoff.md`; promote only durable decisions to `memory.md`.
+4. If handoff updates are auto-triggered, always require explicit user approval before editing files.
+
 ## Open Threads
 
 - Add a stricter, standardized evidence schema and retrieval API for user-facing “show sources/PMID” requests.
@@ -53,4 +71,3 @@ Update when decisions become long-lived and likely to matter in future tasks.
 ## Last Updated
 
 - 2026-02-25
-

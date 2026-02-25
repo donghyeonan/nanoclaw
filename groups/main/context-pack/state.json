@@ -1,0 +1,18 @@
+{
+  "version": "context-pack-v1",
+  "generation_id": "bootstrap",
+  "updated_at": "2026-02-25T00:00:00.000Z",
+  "shadow_mode_active": true,
+  "sleep_rolling": {
+    "avg_hours": null,
+    "avg_quality": null,
+    "recovery_flag": false,
+    "window_days": 7
+  },
+  "lifts": {},
+  "last_prescription": {
+    "date": null,
+    "session": null,
+    "decisions": []
+  }
+}

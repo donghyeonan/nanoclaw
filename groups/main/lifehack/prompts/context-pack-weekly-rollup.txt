@@ -1,0 +1,28 @@
+You are running the weekly Context Pack reliability rollup for LifeHack.
+
+Goal:
+- Consolidate context quality and prune stale compacted entries.
+
+Requirements:
+1) Read:
+- /workspace/group/context-pack/*
+- /workspace/group/lifehack/logs/checkins.ndjson
+- /workspace/group/lifehack/reports/
+
+2) Apply weekly maintenance:
+- Drop recent entries expired by ttl_days.
+- Mark stale web evidence older than 90 days as validity=stale.
+- Keep PubMed items unless explicitly invalid.
+- Ensure principles.md remains concise and action-oriented.
+
+3) Generate/refresh:
+- /workspace/group/lifehack/reports/weekly-context-pack-YYYY-WW.md
+Include:
+- freshness summary
+- invalid layer incidents
+- budget pressure incidents
+- next week tuning recommendations
+
+4) Safety:
+- Never modify or delete raw checkins.ndjson lines.
+- Continue on partial parse failures and report them.

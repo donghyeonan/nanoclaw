@@ -1,0 +1,196 @@
+{
+  "version": "lifehack-v1",
+  "weekly_template": {
+    "mon": "A1",
+    "tue": "B1",
+    "wed": "RECOVERY",
+    "thu": "A2",
+    "fri": "B2",
+    "sat": "OPTIONAL_CARDIO",
+    "sun": "REST"
+  },
+  "sessions": {
+    "A1": {
+      "focus": "strength_front_chain",
+      "lifts": [
+        {
+          "id": "back_squat",
+          "rep_range": [4, 6],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "bench_press",
+          "rep_range": [4, 6],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "pull_up_or_lat_pull",
+          "rep_range": [4, 6],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "lateral_raise",
+          "rep_range": [12, 15],
+          "target_rir": [0, 1],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "hold_or_small_jump"
+        }
+      ]
+    },
+    "B1": {
+      "focus": "strength_posterior_chain",
+      "lifts": [
+        {
+          "id": "romanian_deadlift",
+          "rep_range": [5, 7],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "overhead_press",
+          "rep_range": [4, 6],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "weighted_dip_or_press_variant",
+          "rep_range": [4, 6],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "row_variant",
+          "rep_range": [6, 8],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        }
+      ]
+    },
+    "A2": {
+      "focus": "hypertrophy_front_chain",
+      "lifts": [
+        {
+          "id": "back_squat",
+          "rep_range": [8, 10],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "bench_press",
+          "rep_range": [8, 10],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "pull_up_or_lat_pull",
+          "rep_range": [8, 12],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "lateral_raise",
+          "rep_range": [15, 20],
+          "target_rir": [0, 1],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "hold_or_small_jump"
+        }
+      ]
+    },
+    "B2": {
+      "focus": "hypertrophy_posterior_chain",
+      "lifts": [
+        {
+          "id": "romanian_deadlift",
+          "rep_range": [8, 10],
+          "target_rir": [2, 3],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "overhead_press",
+          "rep_range": [8, 10],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "weighted_dip_or_press_variant",
+          "rep_range": [8, 12],
+          "target_rir": [1, 2],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        },
+        {
+          "id": "row_variant",
+          "rep_range": [10, 12],
+          "target_rir": [0, 1],
+          "work_sets": 3,
+          "form_min": 4,
+          "progression": "fixed_5kg_gate"
+        }
+      ]
+    }
+  },
+  "rules": {
+    "progression": {
+      "increment_kg": 5,
+      "pass_condition": "two_consecutive_sessions_meet_rep_top_rir_form_and_no_pain",
+      "single_fail_action": "hold",
+      "double_fail_action": "minus_5kg_or_minus_10_percent"
+    },
+    "sleep_modulation": {
+      "trigger": {
+        "sleep_h_lt": 6,
+        "sleep_q_lte": 2
+      },
+      "actions": [
+        "no_progression",
+        "minus_one_work_set",
+        "target_rir_plus_one",
+        "load_minus_5_percent"
+      ]
+    }
+  },
+  "visual_links": {
+    "bench_press": [
+      "https://pubmed.ncbi.nlm.nih.gov/38974522/",
+      "https://commons.wikimedia.org/wiki/File:Pectoralis-major.png"
+    ],
+    "pull_up_or_lat_pull": [
+      "https://pubmed.ncbi.nlm.nih.gov/26383875/",
+      "https://commons.wikimedia.org/wiki/File:Latissimus_dorsi.PNG"
+    ],
+    "dip": [
+      "https://pubmed.ncbi.nlm.nih.gov/36293792/",
+      "https://commons.wikimedia.org/wiki/File:Rotatorcuff.jpg"
+    ]
+  }
+}

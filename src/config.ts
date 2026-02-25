@@ -10,10 +10,16 @@ import { ModelProvider, SearchPolicy } from './types.js';
 const envConfig = readEnvFile([
   'ASSISTANT_NAME',
   'ASSISTANT_HAS_OWN_NUMBER',
+  'CONTEXT_PACK_ENABLED',
+  'CONTEXT_PACK_NOMINAL_TOKEN_BUDGET',
+  'CONTEXT_PACK_SAFETY_FACTOR',
+  'CONTEXT_PACK_RECENT_TTL_DAYS',
   'DEFAULT_MODEL_PROVIDER',
   'DEFAULT_SEARCH_POLICY',
   'OAUTH_ONLY',
   'CODEX_HOME',
+  'TELEGRAM_BOT_TOKEN',
+  'TELEGRAM_ONLY',
 ]);
 
 export const ASSISTANT_NAME =
@@ -93,3 +99,33 @@ export const TRIGGER_PATTERN = new RegExp(
 // Uses system timezone by default
 export const TIMEZONE =
   process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+// Telegram configuration
+export const TELEGRAM_BOT_TOKEN =
+  process.env.TELEGRAM_BOT_TOKEN || envConfig.TELEGRAM_BOT_TOKEN || '';
+export const TELEGRAM_ONLY =
+  (process.env.TELEGRAM_ONLY || envConfig.TELEGRAM_ONLY || 'false').toLowerCase() === 'true';
+
+// Context pack configuration
+export const CONTEXT_PACK_ENABLED =
+  (process.env.CONTEXT_PACK_ENABLED || envConfig.CONTEXT_PACK_ENABLED || 'true').toLowerCase() !== 'false';
+export const CONTEXT_PACK_NOMINAL_TOKEN_BUDGET = parseInt(
+  process.env.CONTEXT_PACK_NOMINAL_TOKEN_BUDGET || envConfig.CONTEXT_PACK_NOMINAL_TOKEN_BUDGET || '1400',
+  10,
+);
+export const CONTEXT_PACK_SAFETY_FACTOR = Math.max(
+  0.1,
+  Math.min(
+    1,
+    parseFloat(
+      process.env.CONTEXT_PACK_SAFETY_FACTOR || envConfig.CONTEXT_PACK_SAFETY_FACTOR || '0.7',
+    ),
+  ),
+);
+export const CONTEXT_PACK_RECENT_TTL_DAYS = Math.max(
+  1,
+  parseInt(
+    process.env.CONTEXT_PACK_RECENT_TTL_DAYS || envConfig.CONTEXT_PACK_RECENT_TTL_DAYS || '14',
+    10,
+  ),
+);
