@@ -73,26 +73,37 @@ describe('registered groups DB query', () => {
 });
 
 describe('credentials detection', () => {
-  it('detects ANTHROPIC_API_KEY in env content', () => {
-    const content =
-      'SOME_KEY=value\nANTHROPIC_API_KEY=sk-ant-test123\nOTHER=foo';
-    const hasCredentials =
-      /^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=/m.test(content);
-    expect(hasCredentials).toBe(true);
-  });
-
   it('detects CLAUDE_CODE_OAUTH_TOKEN in env content', () => {
     const content = 'CLAUDE_CODE_OAUTH_TOKEN=token123';
-    const hasCredentials =
-      /^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=/m.test(content);
-    expect(hasCredentials).toBe(true);
+    const hasOAuthCredential = /^CLAUDE_CODE_OAUTH_TOKEN=/m.test(content);
+    expect(hasOAuthCredential).toBe(true);
+  });
+
+  it('does not treat ANTHROPIC_API_KEY-only as OAuth credential', () => {
+    const content = 'SOME_KEY=value\nANTHROPIC_API_KEY=sk-ant-test123\nOTHER=foo';
+    const hasOAuthCredential = /^CLAUDE_CODE_OAUTH_TOKEN=/m.test(content);
+    expect(hasOAuthCredential).toBe(false);
   });
 
   it('returns false when no credentials', () => {
     const content = 'ASSISTANT_NAME="Andy"\nOTHER=foo';
-    const hasCredentials =
-      /^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=/m.test(content);
-    expect(hasCredentials).toBe(false);
+    const hasOAuthCredential = /^CLAUDE_CODE_OAUTH_TOKEN=/m.test(content);
+    expect(hasOAuthCredential).toBe(false);
+  });
+
+  it('detects codex OAuth auth.json mode correctly', () => {
+    const hasCodexOAuth = (raw: string): boolean => {
+      try {
+        const parsed = JSON.parse(raw) as { auth_mode?: string };
+        return parsed.auth_mode === 'chatgpt';
+      } catch {
+        return false;
+      }
+    };
+
+    expect(hasCodexOAuth(JSON.stringify({ auth_mode: 'chatgpt' }))).toBe(true);
+    expect(hasCodexOAuth(JSON.stringify({ auth_mode: 'api_key' }))).toBe(false);
+    expect(hasCodexOAuth('not-json')).toBe(false);
   });
 });
 

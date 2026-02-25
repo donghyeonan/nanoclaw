@@ -33,6 +33,9 @@ claude
 
 Then run `/setup`. Claude Code handles everything: dependencies, authentication, container setup and service configuration.
 
+For migrating to a different Mac server, see the deployment runbook:
+- [docs/DEPLOY_MAC_FRESH_SETUP.md](docs/DEPLOY_MAC_FRESH_SETUP.md)
+
 ## Philosophy
 
 **Small enough to understand.** One process, a few source files and no microservices. If you want to understand the full NanoClaw codebase, just ask Claude Code to walk you through it.

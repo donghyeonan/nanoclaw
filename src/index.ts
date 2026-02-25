@@ -3,6 +3,8 @@ import path from 'path';
 
 import {
   ASSISTANT_NAME,
+  DEFAULT_MODEL_PROVIDER,
+  DEFAULT_SEARCH_POLICY,
   IDLE_TIMEOUT,
   MAIN_GROUP_FOLDER,
   POLL_INTERVAL,
@@ -20,17 +22,22 @@ import {
   ensureContainerRuntimeRunning,
 } from './container-runtime.js';
 import {
+  clearPendingProviderSwitch,
   getAllChats,
   getAllRegisteredGroups,
   getAllSessions,
   getAllTasks,
+  getLatestMessageEvidence,
   getMessagesSince,
   getNewMessages,
+  getPendingProviderSwitch,
   getRouterState,
   initDatabase,
+  setPendingProviderSwitch,
   setRegisteredGroup,
   setRouterState,
   setSession,
+  storeMessageEvidence,
   storeChatMetadata,
   storeMessage,
 } from './db.js';
@@ -39,7 +46,14 @@ import { resolveGroupFolderPath } from './group-folder.js';
 import { startIpcWatcher } from './ipc.js';
 import { findChannel, formatMessages, formatOutbound } from './router.js';
 import { startSchedulerLoop } from './task-scheduler.js';
-import { Channel, NewMessage, RegisteredGroup } from './types.js';
+import {
+  Channel,
+  EvidenceSource,
+  ModelProvider,
+  NewMessage,
+  RegisteredGroup,
+  SearchPolicy,
+} from './types.js';
 import { logger } from './logger.js';
 
 // Re-export for backwards compatibility during refactor
@@ -54,6 +68,182 @@ let messageLoopRunning = false;
 let whatsapp: WhatsAppChannel;
 const channels: Channel[] = [];
 const queue = new GroupQueue();
+
+const EVIDENCE_REQUEST_PATTERN = /(근거|출처|pmid|reference|references|source|sources|논문)/i;
+const FALLBACK_APPROVAL_PATTERN = /^(승인|확인|yes|y|ok|오케이|전환)$/i;
+const FALLBACK_REQUEST_TTL_MS = 10 * 60 * 1000;
+const REFERENCE_DIR = path.join(process.cwd(), 'reference');
+
+interface ParsedEvidence {
+  sources: EvidenceSource[];
+  causeEffect?: string;
+}
+
+function isEvidenceRequest(text: string): boolean {
+  return EVIDENCE_REQUEST_PATTERN.test(text.trim());
+}
+
+function isFallbackApproval(text: string): boolean {
+  return FALLBACK_APPROVAL_PATTERN.test(text.trim());
+}
+
+function normalizeProvider(
+  provider: ModelProvider | undefined,
+  fallback: ModelProvider,
+): ModelProvider {
+  if (provider === 'claude' || provider === 'codex') return provider;
+  return fallback;
+}
+
+function determineProvider(group: RegisteredGroup): {
+  primary: ModelProvider;
+  fallback: ModelProvider;
+  requireConfirmationOnFallback: boolean;
+} {
+  const primary = normalizeProvider(
+    group.containerConfig?.modelProvider,
+    DEFAULT_MODEL_PROVIDER,
+  );
+  const fallback = normalizeProvider(
+    group.containerConfig?.fallbackProvider,
+    primary === 'codex' ? 'claude' : 'codex',
+  );
+  const requireConfirmationOnFallback =
+    group.containerConfig?.requireConfirmationOnFallback ?? true;
+  return { primary, fallback, requireConfirmationOnFallback };
+}
+
+function buildEvidenceContext(prompt: string): string {
+  if (!fs.existsSync(REFERENCE_DIR)) return '';
+
+  const files = fs
+    .readdirSync(REFERENCE_DIR)
+    .filter((name) => name.toLowerCase().endsWith('.md'))
+    .map((name) => path.join(REFERENCE_DIR, name));
+  if (files.length === 0) return '';
+
+  const promptTokens = new Set(
+    prompt
+      .toLowerCase()
+      .split(/[^a-zA-Z0-9가-힣]+/)
+      .filter((t) => t.length >= 2),
+  );
+  if (promptTokens.size === 0) return '';
+
+  const scoredChunks: Array<{ source: string; text: string; score: number }> = [];
+  for (const file of files) {
+    const content = fs.readFileSync(file, 'utf-8');
+    const chunks = content
+      .split(/\n{2,}/)
+      .map((chunk) => chunk.trim())
+      .filter((chunk) => chunk.length >= 80)
+      .slice(0, 400);
+    for (const chunk of chunks) {
+      const tokenSet = new Set(
+        chunk
+          .toLowerCase()
+          .split(/[^a-zA-Z0-9가-힣]+/)
+          .filter((t) => t.length >= 2),
+      );
+      let overlap = 0;
+      for (const token of promptTokens) {
+        if (tokenSet.has(token)) overlap += 1;
+      }
+      if (overlap > 0) {
+        scoredChunks.push({
+          source: path.basename(file),
+          text: chunk,
+          score: overlap,
+        });
+      }
+    }
+  }
+
+  const top = scoredChunks
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+  if (top.length === 0) return '';
+
+  const lines: string[] = ['<evidence_context>'];
+  for (const chunk of top) {
+    lines.push(`[source=${chunk.source}]`);
+    lines.push(chunk.text);
+  }
+  lines.push('</evidence_context>');
+  return lines.join('\n');
+}
+
+function parseEvidenceFromRaw(raw: string): ParsedEvidence {
+  const parsed: ParsedEvidence = { sources: [] };
+  const internalBlocks = Array.from(raw.matchAll(/<internal>([\s\S]*?)<\/internal>/g));
+  const urls = new Set<string>();
+
+  for (const match of internalBlocks) {
+    const text = match[1].trim();
+    if (!text) continue;
+    try {
+      const json = JSON.parse(text) as {
+        evidence?: EvidenceSource[];
+        sources?: EvidenceSource[];
+        cause_effect?: string;
+        causeEffect?: string;
+      };
+      const sources = Array.isArray(json.evidence)
+        ? json.evidence
+        : Array.isArray(json.sources)
+          ? json.sources
+          : [];
+      for (const source of sources) {
+        if (source?.url) urls.add(source.url);
+        parsed.sources.push(source);
+      }
+      parsed.causeEffect =
+        json.cause_effect || json.causeEffect || parsed.causeEffect;
+    } catch {
+      // ignore non-json internal blocks
+    }
+  }
+
+  for (const match of raw.matchAll(/https?:\/\/[^\s)]+/g)) {
+    const url = match[0];
+    if (urls.has(url)) continue;
+    urls.add(url);
+    parsed.sources.push({ url });
+  }
+
+  const deduped: EvidenceSource[] = [];
+  const seen = new Set<string>();
+  for (const source of parsed.sources) {
+    const key = `${source.url || ''}|${source.pmid || ''}|${source.title || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(source);
+  }
+
+  return { sources: deduped.slice(0, 10), causeEffect: parsed.causeEffect };
+}
+
+function formatEvidenceReply(chatJid: string): string {
+  const latest = getLatestMessageEvidence(chatJid);
+  if (!latest) {
+    return '최근 답변에 대한 근거 기록이 없습니다. 다음 답변부터 근거 추적을 시작하겠습니다.';
+  }
+  const lines: string[] = ['최근 답변 근거입니다.'];
+  if (latest.cause_effect) {
+    lines.push(`인과 요약: ${latest.cause_effect}`);
+  }
+  if (latest.sources.length === 0) {
+    lines.push('저장된 출처 링크는 없습니다.');
+  } else {
+    lines.push('출처:');
+    for (const source of latest.sources.slice(0, 6)) {
+      const title = source.title || source.source || 'source';
+      const link = source.url || (source.pmid ? `PMID:${source.pmid}` : 'N/A');
+      lines.push(`- ${title}: ${link}`);
+    }
+  }
+  return lines.join('\n');
+}
 
 function loadState(): void {
   lastTimestamp = getRouterState('last_timestamp') || '';
@@ -153,13 +343,57 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
 
   // For non-main groups, check if trigger is required and present
   if (!isMainGroup && group.requiresTrigger !== false) {
+    const pendingSwitch = getPendingProviderSwitch(chatJid);
     const hasTrigger = missedMessages.some((m) =>
       TRIGGER_PATTERN.test(m.content.trim()),
     );
-    if (!hasTrigger) return true;
+    const hasFallbackApproval = pendingSwitch
+      ? missedMessages.some((m) => isFallbackApproval(m.content.trim()))
+      : false;
+    if (!hasTrigger && !hasFallbackApproval) return true;
   }
 
-  const prompt = formatMessages(missedMessages);
+  const latestUserText = missedMessages[missedMessages.length - 1].content.trim();
+  if (isEvidenceRequest(latestUserText)) {
+    lastAgentTimestamp[chatJid] =
+      missedMessages[missedMessages.length - 1].timestamp;
+    saveState();
+    await channel.sendMessage(chatJid, formatEvidenceReply(chatJid));
+    return true;
+  }
+
+  const providerPolicy = determineProvider(group);
+  let provider = providerPolicy.primary;
+  const pendingSwitch = getPendingProviderSwitch(chatJid);
+  let approvedPromptOverride: string | undefined;
+  if (pendingSwitch) {
+    const expiresAt = Date.parse(pendingSwitch.expires_at);
+    if (Number.isFinite(expiresAt) && Date.now() > expiresAt) {
+      clearPendingProviderSwitch(chatJid);
+    } else if (isFallbackApproval(latestUserText)) {
+      provider = pendingSwitch.to_provider;
+      approvedPromptOverride = pendingSwitch.original_prompt;
+      clearPendingProviderSwitch(chatJid);
+      await channel.sendMessage(
+        chatJid,
+        `승인 확인되었습니다. 이번 요청은 ${provider} provider로 실행합니다.`,
+      );
+    }
+  }
+
+  const basePrompt = approvedPromptOverride || formatMessages(missedMessages);
+  const evidenceContext = approvedPromptOverride ? '' : buildEvidenceContext(basePrompt);
+  const causeEffectPolicy = [
+    '<answer_policy>',
+    '- Explain recommendations in cause -> mechanism/logical link -> action order.',
+    '- For health advice, do not rely on web-only evidence; use at least one internal reference or PubMed source.',
+    '- If evidence is used, append exactly one JSON block inside <internal> tags in this shape:',
+    '{"cause_effect":"...","evidence":[{"title":"...","url":"...","pmid":"...","source":"...","publishedAt":"...","snippet":"..."}]}',
+    '</answer_policy>',
+  ].join('\n');
+  const prompt = approvedPromptOverride || [basePrompt, evidenceContext, causeEffectPolicy]
+    .filter((v) => !!v)
+    .join('\n\n');
 
   // Advance cursor so the piping path in startMessageLoop won't re-fetch
   // these messages. Save the old cursor so we can roll back on error.
@@ -191,7 +425,11 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   let hadError = false;
   let outputSentToUser = false;
 
-  const output = await runAgent(group, prompt, chatJid, async (result) => {
+  const output = await runAgent(group, prompt, chatJid, {
+    provider,
+    searchPolicy: group.containerConfig?.searchPolicy || DEFAULT_SEARCH_POLICY,
+    evidenceContext,
+  }, async (result) => {
     // Streaming output callback — called for each agent result
     if (result.result) {
       const raw =
@@ -203,6 +441,15 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
       logger.info({ group: group.name }, `Agent output: ${raw.slice(0, 200)}`);
       if (text) {
         await channel.sendMessage(chatJid, text);
+        const parsedEvidence = parseEvidenceFromRaw(raw);
+        storeMessageEvidence({
+          chat_jid: chatJid,
+          group_folder: group.folder,
+          provider: result.provider || provider,
+          response_text: text,
+          cause_effect: parsedEvidence.causeEffect || null,
+          sources: parsedEvidence.sources,
+        });
         outputSentToUser = true;
       }
       // Only reset idle timer on actual results, not session-update markers (result: null)
@@ -221,7 +468,32 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
   await channel.setTyping?.(chatJid, false);
   if (idleTimer) clearTimeout(idleTimer);
 
-  if (output === 'error' || hadError) {
+  if (output.status === 'error' || hadError) {
+    if (
+      output.provider === 'codex' &&
+      providerPolicy.requireConfirmationOnFallback &&
+      providerPolicy.fallback === 'claude' &&
+      !outputSentToUser
+    ) {
+      const now = new Date();
+      const expires = new Date(now.getTime() + FALLBACK_REQUEST_TTL_MS);
+      setPendingProviderSwitch({
+        chat_jid: chatJid,
+        group_folder: group.folder,
+        from_provider: 'codex',
+        to_provider: 'claude',
+        original_prompt: prompt,
+        status: 'pending',
+        requested_at: now.toISOString(),
+        expires_at: expires.toISOString(),
+      });
+      await channel.sendMessage(
+        chatJid,
+        'Codex 실행이 실패했습니다. Claude로 1회 전환 실행하려면 "승인"이라고 답장해주세요.',
+      );
+      outputSentToUser = true;
+    }
+
     // If we already sent output to the user, don't roll back the cursor —
     // the user got their response and re-processing would send duplicates.
     if (outputSentToUser) {
@@ -248,8 +520,13 @@ async function runAgent(
   group: RegisteredGroup,
   prompt: string,
   chatJid: string,
+  options: {
+    provider: ModelProvider;
+    searchPolicy: SearchPolicy;
+    evidenceContext?: string;
+  },
   onOutput?: (output: ContainerOutput) => Promise<void>,
-): Promise<'success' | 'error'> {
+): Promise<{ status: 'success' | 'error'; provider: ModelProvider; error?: string }> {
   const isMain = group.folder === MAIN_GROUP_FOLDER;
   const sessionId = sessions[group.folder];
 
@@ -299,6 +576,9 @@ async function runAgent(
         chatJid,
         isMain,
         assistantName: ASSISTANT_NAME,
+        provider: options.provider,
+        searchPolicy: options.searchPolicy,
+        evidenceContext: options.evidenceContext,
       },
       (proc, containerName) =>
         queue.registerProcess(chatJid, proc, containerName, group.folder),
@@ -312,16 +592,24 @@ async function runAgent(
 
     if (output.status === 'error') {
       logger.error(
-        { group: group.name, error: output.error },
+        { group: group.name, provider: output.provider || options.provider, error: output.error },
         'Container agent error',
       );
-      return 'error';
+      return {
+        status: 'error',
+        provider: output.provider || options.provider,
+        error: output.error,
+      };
     }
 
-    return 'success';
+    return { status: 'success', provider: output.provider || options.provider };
   } catch (err) {
-    logger.error({ group: group.name, err }, 'Agent error');
-    return 'error';
+    logger.error({ group: group.name, provider: options.provider, err }, 'Agent error');
+    return {
+      status: 'error',
+      provider: options.provider,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -378,10 +666,14 @@ async function startMessageLoop(): Promise<void> {
           // Non-trigger messages accumulate in DB and get pulled as
           // context when a trigger eventually arrives.
           if (needsTrigger) {
+            const pendingSwitch = getPendingProviderSwitch(chatJid);
             const hasTrigger = groupMessages.some((m) =>
               TRIGGER_PATTERN.test(m.content.trim()),
             );
-            if (!hasTrigger) continue;
+            const hasFallbackApproval = pendingSwitch
+              ? groupMessages.some((m) => isFallbackApproval(m.content.trim()))
+              : false;
+            if (!hasTrigger && !hasFallbackApproval) continue;
           }
 
           // Pull all messages since lastAgentTimestamp so non-trigger

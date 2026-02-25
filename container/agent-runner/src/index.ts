@@ -27,6 +27,9 @@ interface ContainerInput {
   isMain: boolean;
   isScheduledTask?: boolean;
   assistantName?: string;
+  provider?: 'codex' | 'claude';
+  searchPolicy?: 'off' | 'on' | 'health_only';
+  evidenceContext?: string;
   secrets?: Record<string, string>;
 }
 

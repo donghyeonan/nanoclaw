@@ -1,6 +1,6 @@
 # NanoClaw Specification
 
-A personal Claude assistant accessible via WhatsApp, with persistent memory per conversation, scheduled tasks, and email integration.
+A personal WhatsApp assistant with dual runtime (`codex` primary, `claude` fallback), persistent memory per conversation, scheduled tasks, and evidence-traceable health coaching responses.
 
 ---
 
@@ -23,6 +23,8 @@ A personal Claude assistant accessible via WhatsApp, with persistent memory per 
 ## Architecture
 
 ```
+
+Note: the diagram focuses on the Claude container path. Codex primary execution runs on the host via `codex exec` and does not require the container.
 ┌─────────────────────────────────────────────────────────────────────┐
 │                        HOST (macOS)                                  │
 │                   (Main Node.js Process)                             │
@@ -42,7 +44,7 @@ A personal Claude assistant accessible via WhatsApp, with persistent memory per 
 │  └────────┬─────────┘    └────────┬─────────┘    └───────────────┘  │
 │           │                       │                                  │
 │           └───────────┬───────────┘                                  │
-│                       │ spawns container                             │
+│                       │ routes to runtime                            │
 │                       ▼                                              │
 ├─────────────────────────────────────────────────────────────────────┤
 │                     CONTAINER (Linux VM)                              │
@@ -76,7 +78,7 @@ A personal Claude assistant accessible via WhatsApp, with persistent memory per 
 | WhatsApp Connection | Node.js (@whiskeysockets/baileys) | Connect to WhatsApp, send/receive messages |
 | Message Storage | SQLite (better-sqlite3) | Store messages for polling |
 | Container Runtime | Containers (Linux VMs) | Isolated environments for agent execution |
-| Agent | @anthropic-ai/claude-agent-sdk (0.2.29) | Run Claude with tools and MCP servers |
+| Agent Runtime | Codex CLI + @anthropic-ai/claude-agent-sdk | Codex primary runtime, Claude fallback runtime |
 | Browser Automation | agent-browser + Chromium | Web interaction and screenshots |
 | Runtime | Node.js 20+ | Host process for routing and scheduling |
 
@@ -111,7 +113,7 @@ nanoclaw/
 │   ├── mount-security.ts          # Mount allowlist validation for containers
 │   ├── whatsapp-auth.ts           # Standalone WhatsApp authentication
 │   ├── task-scheduler.ts          # Runs scheduled tasks when due
-│   └── container-runner.ts        # Spawns agents in containers
+│   └── container-runner.ts        # Spawns codex on host or claude agents in containers
 │
 ├── container/
 │   ├── Dockerfile                 # Container image (runs as 'node' user, includes Claude Code CLI)
@@ -151,7 +153,7 @@ nanoclaw/
 │
 ├── store/                         # Local data (gitignored)
 │   ├── auth/                      # WhatsApp authentication state
-│   └── messages.db                # SQLite database (messages, chats, scheduled_tasks, task_run_logs, registered_groups, sessions, router_state)
+│   └── messages.db                # SQLite database (messages, chats, scheduled_tasks, task_run_logs, registered_groups, sessions, router_state, message_evidence, pending_provider_switch)
 │
 ├── data/                          # Application state (gitignored)
 │   ├── sessions/                  # Per-group session data (.claude/ dirs with JSONL transcripts)
@@ -179,6 +181,10 @@ import path from 'path';
 export const ASSISTANT_NAME = process.env.ASSISTANT_NAME || 'Andy';
 export const POLL_INTERVAL = 2000;
 export const SCHEDULER_POLL_INTERVAL = 60000;
+export const DEFAULT_MODEL_PROVIDER = 'codex';
+export const DEFAULT_SEARCH_POLICY = 'health_only';
+export const OAUTH_ONLY = true;
+export const CODEX_HOME = process.env.CODEX_HOME || '~/.codex';
 
 // Paths are absolute (required for container mounts)
 const PROJECT_ROOT = process.cwd();
@@ -217,6 +223,10 @@ registerGroup("1234567890@g.us", {
       },
     ],
     timeout: 600000,
+    modelProvider: "codex",
+    fallbackProvider: "claude",
+    searchPolicy: "health_only",
+    requireConfirmationOnFallback: true,
   },
 });
 ```
@@ -225,22 +235,20 @@ Additional mounts appear at `/workspace/extra/{containerPath}` inside the contai
 
 **Mount syntax note:** Read-write mounts use `-v host:container`, but readonly mounts require `--mount "type=bind,source=...,target=...,readonly"` (the `:ro` suffix may not work on all runtimes).
 
-### Claude Authentication
+### Provider Authentication (OAuth-only)
 
-Configure authentication in a `.env` file in the project root. Two options:
+NanoClaw runs in OAuth-only mode by default (`OAUTH_ONLY=true`).
 
-**Option 1: Claude Subscription (OAuth token)**
+Configure Claude fallback OAuth token in `.env`:
 ```bash
 CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-...
 ```
-The token can be extracted from `~/.claude/.credentials.json` if you're logged in to Claude Code.
 
-**Option 2: Pay-per-use API Key**
-```bash
-ANTHROPIC_API_KEY=sk-ant-api03-...
-```
+Configure Codex OAuth by logging in with ChatGPT:
+- Run `codex login`
+- Ensure `${CODEX_HOME:-~/.codex}/auth.json` exists with `auth_mode=chatgpt`
 
-Only the authentication variables (`CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY`) are extracted from `.env` and written to `data/env/env`, then mounted into the container at `/workspace/env-dir/env` and sourced by the entrypoint script. This ensures other environment variables in `.env` are not exposed to the agent. This workaround is needed because some container runtimes lose `-e` environment variables when using `-i` (interactive mode with piped stdin).
+`ANTHROPIC_API_KEY` and API-key auth flows are ignored when OAuth-only mode is enabled.
 
 ### Changing the Assistant Name
 
@@ -337,16 +345,17 @@ Sessions enable conversation continuity - Claude remembers what you talked about
    └── Build prompt with full conversation context
    │
    ▼
-7. Router invokes Claude Agent SDK:
-   ├── cwd: groups/{group-name}/
-   ├── prompt: conversation history + current message
-   ├── resume: session_id (for continuity)
-   └── mcpServers: nanoclaw (scheduler)
+7. Router selects provider and invokes runtime:
+   ├── Primary: Codex (`codex exec`, optional `--search` by searchPolicy)
+   ├── Fallback: Claude container runtime (only after user confirmation)
+   ├── prompt: conversation history + evidence_context + answer_policy
+   └── resume: session continuity where supported
    │
    ▼
-8. Claude processes message:
+8. Selected provider processes message:
    ├── Reads CLAUDE.md files for context
-   └── Uses tools as needed (search, email, etc.)
+   ├── Uses search tools based on policy (`off` / `on` / `health_only`)
+   └── Emits evidence trace (`PMID`, URL, title, publish date) for storage
    │
    ▼
 9. Router prefixes response with assistant name and sends via WhatsApp
@@ -358,7 +367,7 @@ Sessions enable conversation continuity - Claude remembers what you talked about
 ### Trigger Word Matching
 
 Messages must start with the trigger pattern (default: `@Andy`):
-- `@Andy what's the weather?` → ✅ Triggers Claude
+- `@Andy what's the weather?` → ✅ Triggers agent runtime
 - `@andy help me` → ✅ Triggers (case insensitive)
 - `Hey @Andy` → ❌ Ignored (trigger not at start)
 - `What's up?` → ❌ Ignored (no trigger)

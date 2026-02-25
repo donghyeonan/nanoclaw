@@ -4,6 +4,24 @@ export interface AdditionalMount {
   readonly?: boolean; // Default: true for safety
 }
 
+export type ModelProvider = 'codex' | 'claude';
+export type SearchPolicy = 'off' | 'on' | 'health_only';
+
+export interface ProviderPolicy {
+  primary: ModelProvider;
+  fallback: ModelProvider;
+  requireConfirmationOnFallback: boolean;
+}
+
+export interface EvidenceSource {
+  title?: string;
+  url?: string;
+  pmid?: string;
+  source?: string;
+  publishedAt?: string;
+  snippet?: string;
+}
+
 /**
  * Mount Allowlist - Security configuration for additional mounts
  * This file should be stored at ~/.config/nanoclaw/mount-allowlist.json
@@ -30,6 +48,10 @@ export interface AllowedRoot {
 export interface ContainerConfig {
   additionalMounts?: AdditionalMount[];
   timeout?: number; // Default: 300000 (5 minutes)
+  modelProvider?: ModelProvider;
+  fallbackProvider?: ModelProvider;
+  searchPolicy?: SearchPolicy;
+  requireConfirmationOnFallback?: boolean;
 }
 
 export interface RegisteredGroup {
@@ -74,6 +96,28 @@ export interface TaskRunLog {
   status: 'success' | 'error';
   result: string | null;
   error: string | null;
+}
+
+export interface MessageEvidenceRecord {
+  id: number;
+  chat_jid: string;
+  group_folder: string;
+  provider: ModelProvider;
+  response_text: string;
+  cause_effect: string | null;
+  sources: EvidenceSource[];
+  created_at: string;
+}
+
+export interface PendingProviderSwitch {
+  chat_jid: string;
+  group_folder: string;
+  from_provider: ModelProvider;
+  to_provider: ModelProvider;
+  original_prompt: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired';
+  requested_at: string;
+  expires_at: string;
 }
 
 // --- Channel abstraction ---

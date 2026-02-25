@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { EventEmitter } from 'events';
 import { PassThrough } from 'stream';
+import { spawn } from 'child_process';
+import fs from 'fs';
 
 // Sentinel markers must match container-runner.ts
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
@@ -8,12 +10,16 @@ const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
 
 // Mock config
 vi.mock('./config.js', () => ({
+  CODEX_HOME: '/tmp/nanoclaw-test-codex-home',
   CONTAINER_IMAGE: 'nanoclaw-agent:latest',
   CONTAINER_MAX_OUTPUT_SIZE: 10485760,
   CONTAINER_TIMEOUT: 1800000, // 30min
   DATA_DIR: '/tmp/nanoclaw-test-data',
+  DEFAULT_MODEL_PROVIDER: 'claude',
+  DEFAULT_SEARCH_POLICY: 'health_only',
   GROUPS_DIR: '/tmp/nanoclaw-test-groups',
   IDLE_TIMEOUT: 1800000, // 30min
+  OAUTH_ONLY: false,
   TIMEZONE: 'America/Los_Angeles',
 }));
 
@@ -25,6 +31,12 @@ vi.mock('./logger.js', () => ({
     warn: vi.fn(),
     error: vi.fn(),
   },
+}));
+
+vi.mock('./env.js', () => ({
+  readEnvFile: vi.fn(() => ({
+    CLAUDE_CODE_OAUTH_TOKEN: 'test-oauth-token',
+  })),
 }));
 
 // Mock fs
@@ -118,6 +130,7 @@ describe('container-runner timeout behavior', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.mocked(spawn).mockClear();
   });
 
   it('timeout after output resolves as success', async () => {
@@ -205,5 +218,102 @@ describe('container-runner timeout behavior', () => {
     const result = await resultPromise;
     expect(result.status).toBe('success');
     expect(result.newSessionId).toBe('session-456');
+  });
+});
+
+describe('container-runner codex provider', () => {
+  beforeEach(() => {
+    fakeProc = createFakeProcess();
+    vi.mocked(spawn).mockClear();
+    vi.mocked(spawn).mockImplementation(
+      () => fakeProc as unknown as ReturnType<typeof spawn>,
+    );
+    vi.mocked(fs.existsSync).mockImplementation((target) => {
+      const p = String(target);
+      if (p.endsWith('/auth.json')) return true;
+      return false;
+    });
+    vi.mocked(fs.readFileSync).mockImplementation((target) => {
+      const p = String(target);
+      if (p.endsWith('/auth.json')) {
+        return JSON.stringify({ auth_mode: 'chatgpt' });
+      }
+      return 'codex result';
+    });
+  });
+
+  it('enables --search when codex searchPolicy is on', async () => {
+    const resultPromise = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'on',
+      },
+      () => {},
+    );
+
+    fakeProc.emit('close', 0);
+    const result = await resultPromise;
+
+    expect(result.status).toBe('success');
+    const spawnArgs = vi.mocked(spawn).mock.calls[0][1] as string[];
+    expect(spawnArgs).toContain('--search');
+  });
+
+  it('omits --search when health_only prompt is non-health', async () => {
+    const resultPromise = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'health_only',
+        prompt: 'hello team',
+      },
+      () => {},
+    );
+
+    fakeProc.emit('close', 0);
+    const result = await resultPromise;
+
+    expect(result.status).toBe('success');
+    const spawnArgs = vi.mocked(spawn).mock.calls[0][1] as string[];
+    expect(spawnArgs).not.toContain('--search');
+  });
+
+  it('retries without --search when codex does not support the flag', async () => {
+    const firstProc = createFakeProcess();
+    const secondProc = createFakeProcess();
+    vi.mocked(spawn)
+      .mockImplementationOnce(
+        () => firstProc as unknown as ReturnType<typeof spawn>,
+      )
+      .mockImplementationOnce(
+        () => secondProc as unknown as ReturnType<typeof spawn>,
+      );
+
+    const resultPromise = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'on',
+      },
+      () => {},
+    );
+
+    firstProc.stderr.push("unknown option '--search'");
+    firstProc.emit('close', 1);
+    await Promise.resolve();
+    secondProc.emit('close', 0);
+
+    const result = await resultPromise;
+    expect(result.status).toBe('success');
+    expect(result.result).toContain('검색 비활성 상태');
+
+    const firstArgs = vi.mocked(spawn).mock.calls[0][1] as string[];
+    const secondArgs = vi.mocked(spawn).mock.calls[1][1] as string[];
+    expect(firstArgs).toContain('--search');
+    expect(secondArgs).not.toContain('--search');
   });
 });

@@ -7,10 +7,13 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  CODEX_HOME,
   CONTAINER_IMAGE,
   CONTAINER_MAX_OUTPUT_SIZE,
   CONTAINER_TIMEOUT,
   DATA_DIR,
+  DEFAULT_MODEL_PROVIDER,
+  DEFAULT_SEARCH_POLICY,
   GROUPS_DIR,
   IDLE_TIMEOUT,
   TIMEZONE,
@@ -24,7 +27,7 @@ import {
   stopContainer,
 } from './container-runtime.js';
 import { validateAdditionalMounts } from './mount-security.js';
-import { RegisteredGroup } from './types.js';
+import { ModelProvider, RegisteredGroup, SearchPolicy } from './types.js';
 
 // Sentinel markers for robust output parsing (must match agent-runner)
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
@@ -38,6 +41,9 @@ export interface ContainerInput {
   isMain: boolean;
   isScheduledTask?: boolean;
   assistantName?: string;
+  provider?: ModelProvider;
+  searchPolicy?: SearchPolicy;
+  evidenceContext?: string;
   secrets?: Record<string, string>;
 }
 
@@ -46,6 +52,7 @@ export interface ContainerOutput {
   result: string | null;
   newSessionId?: string;
   error?: string;
+  provider?: ModelProvider;
 }
 
 interface VolumeMount {
@@ -203,8 +210,326 @@ function buildVolumeMounts(
  * Read allowed secrets from .env for passing to the container via stdin.
  * Secrets are never written to disk or mounted as files.
  */
-function readSecrets(): Record<string, string> {
-  return readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY']);
+function readSecrets(provider: ModelProvider): Record<string, string> {
+  const envSecrets = readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY']);
+  if (provider !== 'claude') return {};
+
+  if (envSecrets.ANTHROPIC_API_KEY) {
+    logger.warn(
+      'ANTHROPIC_API_KEY is present but ignored because OAuth-only policy is enforced',
+    );
+  }
+  if (!envSecrets.CLAUDE_CODE_OAUTH_TOKEN) {
+    return {};
+  }
+  return { CLAUDE_CODE_OAUTH_TOKEN: envSecrets.CLAUDE_CODE_OAUTH_TOKEN };
+}
+
+function resolveProvider(group: RegisteredGroup, input: ContainerInput): ModelProvider {
+  return (
+    input.provider ||
+    group.containerConfig?.modelProvider ||
+    DEFAULT_MODEL_PROVIDER
+  );
+}
+
+function resolveSearchPolicy(group: RegisteredGroup, input: ContainerInput): SearchPolicy {
+  return (
+    input.searchPolicy ||
+    group.containerConfig?.searchPolicy ||
+    DEFAULT_SEARCH_POLICY
+  );
+}
+
+function isHealthOrResearchPrompt(prompt: string): boolean {
+  const p = prompt.toLowerCase();
+  return (
+    /sleep|debt|insomnia|circadian|nutrition|exercise|caffeine|pmid|pubmed|research|rct|meta/.test(p) ||
+    /today|latest|current|recent|update|news|guideline|guidelines|price|schedule/.test(p) ||
+    /수면|부채|운동|영양|카페인|연구|근거|출처|논문|최신|오늘|업데이트|가이드라인/.test(prompt)
+  );
+}
+
+function shouldEnableCodexSearch(policy: SearchPolicy, prompt: string): boolean {
+  if (policy === 'off') return false;
+  if (policy === 'on') return true;
+  return isHealthOrResearchPrompt(prompt);
+}
+
+function validateCodexOAuth(): { ok: boolean; message?: string } {
+  const authPath = path.join(CODEX_HOME, 'auth.json');
+  if (!fs.existsSync(authPath)) {
+    return {
+      ok: false,
+      message: `Codex OAuth credentials not found at ${authPath}. Run "codex login" first.`,
+    };
+  }
+
+  try {
+    const raw = fs.readFileSync(authPath, 'utf-8');
+    const auth = JSON.parse(raw) as { auth_mode?: string; OPENAI_API_KEY?: string | null };
+    if (!auth.auth_mode) {
+      return {
+        ok: false,
+        message: `Codex auth.json exists but auth_mode is missing at ${authPath}.`,
+      };
+    }
+    if (auth.auth_mode !== 'chatgpt') {
+      return {
+        ok: false,
+        message: `Codex auth_mode=${auth.auth_mode} is not allowed. OAuth-only policy requires auth_mode=chatgpt.`,
+      };
+    }
+    if (auth.OPENAI_API_KEY) {
+      logger.warn('OPENAI_API_KEY is present in codex auth.json but ignored because OAuth-only policy is enforced');
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Failed to parse Codex auth.json: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function extractSourcesFromJsonLine(line: string): Array<Record<string, string>> {
+  try {
+    const obj = JSON.parse(line);
+    const found: Array<Record<string, string>> = [];
+    const walk = (value: unknown, parent?: Record<string, unknown>) => {
+      if (!value) return;
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+        return;
+      }
+      if (typeof value === 'object') {
+        const rec = value as Record<string, unknown>;
+        const url = typeof rec.url === 'string' ? rec.url : undefined;
+        const title = typeof rec.title === 'string' ? rec.title : undefined;
+        const pmid = typeof rec.pmid === 'string' ? rec.pmid : undefined;
+        const publishedAt =
+          typeof rec.publishedAt === 'string'
+            ? rec.publishedAt
+            : typeof rec.published_at === 'string'
+              ? rec.published_at
+              : undefined;
+        if (url || pmid) {
+          found.push({
+            title: title || (typeof parent?.title === 'string' ? parent.title : undefined) || '',
+            url: url || '',
+            pmid: pmid || '',
+            publishedAt: publishedAt || '',
+          });
+        }
+        for (const next of Object.values(rec)) {
+          walk(next, rec);
+        }
+      }
+    };
+    walk(obj);
+    return found.filter((s) => s.url || s.pmid);
+  } catch {
+    return [];
+  }
+}
+
+function dedupeSources(
+  sources: Array<Record<string, string>>,
+): Array<Record<string, string>> {
+  const seen = new Set<string>();
+  const deduped: Array<Record<string, string>> = [];
+  for (const source of sources) {
+    const key = `${source.url || ''}|${source.pmid || ''}|${source.title || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(source);
+  }
+  return deduped;
+}
+
+async function runCodexAgent(
+  group: RegisteredGroup,
+  input: ContainerInput,
+  _onProcess: (proc: ChildProcess, containerName: string) => void,
+  onOutput?: (output: ContainerOutput) => Promise<void>,
+): Promise<ContainerOutput> {
+  const authCheck = validateCodexOAuth();
+  if (!authCheck.ok) {
+    return {
+      status: 'error',
+      result: null,
+      error: authCheck.message,
+      provider: 'codex',
+    };
+  }
+
+  const groupDir = resolveGroupFolderPath(group.folder);
+  fs.mkdirSync(groupDir, { recursive: true });
+  const logsDir = path.join(groupDir, 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const outputFile = path.join(logsDir, `codex-last-${timestamp}.txt`);
+  const searchPolicy = resolveSearchPolicy(group, input);
+  const requestedSearch = shouldEnableCodexSearch(searchPolicy, input.prompt);
+  const runCodexOnce = async (useSearch: boolean): Promise<{
+    code: number | null;
+    stdout: string;
+    stderr: string;
+    sources: Array<Record<string, string>>;
+    spawnError?: string;
+  }> =>
+    new Promise((resolve) => {
+      const args = [
+        ...(useSearch ? ['--search'] : []),
+        'exec',
+        '--json',
+        '--skip-git-repo-check',
+        '--sandbox',
+        'workspace-write',
+        '--ask-for-approval',
+        'never',
+        '-C',
+        groupDir,
+        '--output-last-message',
+        outputFile,
+        '-',
+      ];
+
+      logger.info(
+        {
+          group: group.name,
+          searchPolicy,
+          enableSearch: useSearch,
+          codexHome: CODEX_HOME,
+        },
+        'Spawning codex agent',
+      );
+
+      const proc = spawn('codex', args, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          CODEX_HOME,
+        },
+      });
+
+      let stdout = '';
+      let stderr = '';
+      const sources: Array<Record<string, string>> = [];
+
+      proc.stdout.on('data', (data) => {
+        const chunk = data.toString();
+        stdout += chunk;
+        for (const line of chunk.split('\n')) {
+          if (!line.trim()) continue;
+          sources.push(...extractSourcesFromJsonLine(line));
+        }
+      });
+
+      proc.stderr.on('data', (data) => {
+        stderr += data.toString();
+      });
+
+      proc.on('error', (err) => {
+        resolve({
+          code: null,
+          stdout,
+          stderr,
+          sources,
+          spawnError: `Codex spawn error: ${err.message}`,
+        });
+      });
+
+      proc.on('close', (code) => {
+        resolve({ code, stdout, stderr, sources });
+      });
+
+      proc.stdin.write(input.prompt);
+      proc.stdin.end();
+    });
+
+  const first = await runCodexOnce(requestedSearch);
+  if (first.spawnError) {
+    return {
+      status: 'error',
+      result: null,
+      error: first.spawnError,
+      provider: 'codex',
+    };
+  }
+
+  let finalRun = first;
+  let searchDegraded = false;
+  const combinedErrorText = `${first.stdout}\n${first.stderr}`.toLowerCase();
+  const searchFlagUnsupported =
+    combinedErrorText.includes('--search') &&
+    (combinedErrorText.includes('unknown option') ||
+      combinedErrorText.includes('unknown argument') ||
+      combinedErrorText.includes('unrecognized option') ||
+      combinedErrorText.includes('unexpected argument'));
+
+  if (requestedSearch && first.code !== 0 && searchFlagUnsupported) {
+    logger.warn(
+      { group: group.name },
+      'Codex search flag unsupported; retrying without --search',
+    );
+    searchDegraded = true;
+    finalRun = await runCodexOnce(false);
+    if (finalRun.spawnError) {
+      return {
+        status: 'error',
+        result: null,
+        error: finalRun.spawnError,
+        provider: 'codex',
+      };
+    }
+  }
+
+  if (finalRun.code !== 0) {
+    return {
+      status: 'error',
+      result: null,
+      error: `Codex exited with code ${finalRun.code}: ${finalRun.stderr.slice(-300)}`,
+      provider: 'codex',
+    };
+  }
+
+  let result = '';
+  try {
+    result = fs.readFileSync(outputFile, 'utf-8').trim();
+  } catch {
+    // fallback to stdout if output file was not produced
+    result = finalRun.stdout.trim();
+  }
+
+  if (!result) {
+    return {
+      status: 'error',
+      result: null,
+      error: 'Codex completed without a final response.',
+      provider: 'codex',
+    };
+  }
+
+  if (searchDegraded) {
+    result = `검색 비활성 상태: 현재 Codex CLI에서 --search를 지원하지 않아 local reference only 모드로 실행했습니다.\n\n${result}`;
+  }
+
+  const evidenceSources = dedupeSources(finalRun.sources).slice(0, 10);
+  if (evidenceSources.length > 0) {
+    result += `\n<internal>${JSON.stringify({ evidence: evidenceSources })}</internal>`;
+  }
+
+  const output: ContainerOutput = {
+    status: 'success',
+    result,
+    provider: 'codex',
+  };
+  if (onOutput) {
+    await onOutput(output);
+  }
+  return output;
 }
 
 function buildContainerArgs(
@@ -245,6 +570,21 @@ export async function runContainerAgent(
   onProcess: (proc: ChildProcess, containerName: string) => void,
   onOutput?: (output: ContainerOutput) => Promise<void>,
 ): Promise<ContainerOutput> {
+  const provider = resolveProvider(group, input);
+  if (provider === 'codex') {
+    return runCodexAgent(group, input, onProcess, onOutput);
+  }
+
+  const claudeSecrets = readSecrets(provider);
+  if (provider === 'claude' && !claudeSecrets.CLAUDE_CODE_OAUTH_TOKEN) {
+    return {
+      status: 'error',
+      result: null,
+      error: 'CLAUDE_CODE_OAUTH_TOKEN is required (OAuth-only policy).',
+      provider: 'claude',
+    };
+  }
+
   const startTime = Date.now();
 
   const groupDir = resolveGroupFolderPath(group.folder);
@@ -294,7 +634,7 @@ export async function runContainerAgent(
     let stderrTruncated = false;
 
     // Pass secrets via stdin (never written to disk or mounted as files)
-    input.secrets = readSecrets();
+    input.secrets = claudeSecrets;
     container.stdin.write(JSON.stringify(input));
     container.stdin.end();
     // Remove secrets from input so they don't appear in logs
@@ -338,6 +678,7 @@ export async function runContainerAgent(
 
           try {
             const parsed: ContainerOutput = JSON.parse(jsonStr);
+            parsed.provider = provider;
             if (parsed.newSessionId) {
               newSessionId = parsed.newSessionId;
             }
@@ -444,6 +785,7 @@ export async function runContainerAgent(
               status: 'success',
               result: null,
               newSessionId,
+              provider,
             });
           });
           return;
@@ -458,6 +800,7 @@ export async function runContainerAgent(
           status: 'error',
           result: null,
           error: `Container timed out after ${configTimeout}ms`,
+          provider,
         });
         return;
       }
@@ -537,6 +880,7 @@ export async function runContainerAgent(
           status: 'error',
           result: null,
           error: `Container exited with code ${code}: ${stderr.slice(-200)}`,
+          provider,
         });
         return;
       }
@@ -552,6 +896,7 @@ export async function runContainerAgent(
             status: 'success',
             result: null,
             newSessionId,
+            provider,
           });
         });
         return;
@@ -586,7 +931,7 @@ export async function runContainerAgent(
           'Container completed',
         );
 
-        resolve(output);
+        resolve({ ...output, provider });
       } catch (err) {
         logger.error(
           {
@@ -602,6 +947,7 @@ export async function runContainerAgent(
           status: 'error',
           result: null,
           error: `Failed to parse container output: ${err instanceof Error ? err.message : String(err)}`,
+          provider,
         });
       }
     });
@@ -616,6 +962,7 @@ export async function runContainerAgent(
         status: 'error',
         result: null,
         error: `Container spawn error: ${err.message}`,
+        provider,
       });
     });
   });
