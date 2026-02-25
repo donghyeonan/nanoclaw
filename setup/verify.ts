@@ -89,12 +89,47 @@ export async function run(_args: string[]): Promise<void> {
 
   // 3. Check credentials
   let credentials = 'missing';
+  let hasClaudeOAuth = false;
+  let hasAnthropicApiKey = false;
+  let codexHomeFromEnvFile: string | undefined;
   const envFile = path.join(projectRoot, '.env');
   if (fs.existsSync(envFile)) {
     const envContent = fs.readFileSync(envFile, 'utf-8');
-    if (/^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=/m.test(envContent)) {
-      credentials = 'configured';
+    hasClaudeOAuth = /^CLAUDE_CODE_OAUTH_TOKEN=/m.test(envContent);
+    hasAnthropicApiKey = /^ANTHROPIC_API_KEY=/m.test(envContent);
+    const codexHomeMatch = envContent.match(/^CODEX_HOME=(.+)$/m);
+    if (codexHomeMatch?.[1]) {
+      codexHomeFromEnvFile = codexHomeMatch[1]
+        .trim()
+        .replace(/^['"]|['"]$/g, '');
     }
+  }
+
+  const codexHomeEnv = process.env.CODEX_HOME || codexHomeFromEnvFile;
+  const codexHome =
+    codexHomeEnv && codexHomeEnv.startsWith('~/')
+      ? path.join(homeDir, codexHomeEnv.slice(2))
+      : codexHomeEnv || path.join(homeDir, '.codex');
+  const codexAuthPath = path.join(codexHome, 'auth.json');
+  let hasCodexOAuth = false;
+  if (fs.existsSync(codexAuthPath)) {
+    try {
+      const raw = fs.readFileSync(codexAuthPath, 'utf-8');
+      const parsed = JSON.parse(raw) as { auth_mode?: string };
+      hasCodexOAuth = parsed.auth_mode === 'chatgpt';
+    } catch {
+      hasCodexOAuth = false;
+    }
+  }
+
+  if (hasClaudeOAuth && hasCodexOAuth) {
+    credentials = 'configured';
+  } else if (hasCodexOAuth) {
+    credentials = 'codex_oauth_only';
+  } else if (hasClaudeOAuth) {
+    credentials = 'claude_oauth_only';
+  } else if (hasAnthropicApiKey) {
+    credentials = 'api_key_only_ignored';
   }
 
   // 4. Check WhatsApp auth
@@ -129,7 +164,7 @@ export async function run(_args: string[]): Promise<void> {
   // Determine overall status
   const status =
     service === 'running' &&
-    credentials !== 'missing' &&
+    credentials === 'configured' &&
     whatsappAuth !== 'not_found' &&
     registeredGroups > 0
       ? 'success'

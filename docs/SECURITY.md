@@ -11,6 +11,13 @@
 
 ## Security Boundaries
 
+### 0. Runtime Policy Boundary
+
+NanoClaw uses dual runtime with explicit policy:
+- `codex` is primary.
+- `claude` is fallback only after explicit user confirmation.
+- Automatic fallback is disabled to prevent silent provider switching.
+
 ### 1. Container Isolation (Primary Boundary)
 
 Agents execute in containers (lightweight Linux VMs), providing:
@@ -20,6 +27,8 @@ Agents execute in containers (lightweight Linux VMs), providing:
 - **Ephemeral containers** - Fresh environment per invocation (`--rm`)
 
 This is the primary security boundary. Rather than relying on application-level permission checks, the attack surface is limited by what's mounted.
+
+For Codex primary runtime, NanoClaw uses Codex CLI sandbox mode (`workspace-write`) with non-interactive approvals (`--ask-for-approval never`) and explicit search policy gating.
 
 ### 2. Mount Security
 
@@ -67,20 +76,21 @@ Messages and task operations are verified against group identity:
 ### 5. Credential Handling
 
 **Mounted Credentials:**
-- Claude auth tokens (filtered from `.env`, read-only)
+- Claude OAuth token (`CLAUDE_CODE_OAUTH_TOKEN`, filtered from `.env`)
 
 **NOT Mounted:**
 - WhatsApp session (`store/auth/`) - host only
 - Mount allowlist - external, never mounted
+- Codex auth state (`$CODEX_HOME/auth.json`) - host only
 - Any credentials matching blocked patterns
 
 **Credential Filtering:**
-Only these environment variables are exposed to containers:
+Only this environment variable is exposed to containers:
 ```typescript
-const allowedVars = ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY'];
+const allowedVars = ['CLAUDE_CODE_OAUTH_TOKEN'];
 ```
 
-> **Note:** Anthropic credentials are mounted so that Claude Code can authenticate when the agent runs. However, this means the agent itself can discover these credentials via Bash or file operations. Ideally, Claude Code would authenticate without exposing credentials to the agent's execution environment, but I couldn't figure this out. **PRs welcome** if you have ideas for credential isolation.
+`ANTHROPIC_API_KEY` is ignored when OAuth-only mode is enabled.
 
 ## Privilege Comparison
 

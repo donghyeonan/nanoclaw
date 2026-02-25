@@ -2,13 +2,18 @@ import { describe, it, expect, beforeEach } from 'vitest';
 
 import {
   _initTestDatabase,
+  clearPendingProviderSwitch,
   createTask,
   deleteTask,
   getAllChats,
+  getLatestMessageEvidence,
   getMessagesSince,
   getNewMessages,
+  getPendingProviderSwitch,
   getTaskById,
+  setPendingProviderSwitch,
   storeChatMetadata,
+  storeMessageEvidence,
   storeMessage,
   updateTask,
 } from './db.js';
@@ -323,5 +328,76 @@ describe('task CRUD', () => {
 
     deleteTask('task-3');
     expect(getTaskById('task-3')).toBeUndefined();
+  });
+});
+
+describe('message evidence', () => {
+  it('stores and retrieves latest evidence by chat', () => {
+    storeMessageEvidence({
+      chat_jid: 'group@g.us',
+      group_folder: 'main',
+      provider: 'codex',
+      response_text: 'response one',
+      cause_effect: 'short cause-effect',
+      sources: [
+        { title: 'A', url: 'https://example.com/a' },
+        { title: 'B', pmid: '123456' },
+      ],
+      created_at: '2025-01-01T00:00:00.000Z',
+    });
+
+    storeMessageEvidence({
+      chat_jid: 'group@g.us',
+      group_folder: 'main',
+      provider: 'claude',
+      response_text: 'response two',
+      sources: [{ title: 'C', url: 'https://example.com/c' }],
+      created_at: '2025-01-01T00:00:01.000Z',
+    });
+
+    const latest = getLatestMessageEvidence('group@g.us');
+    expect(latest).toBeDefined();
+    expect(latest!.provider).toBe('claude');
+    expect(latest!.response_text).toBe('response two');
+    expect(latest!.sources).toHaveLength(1);
+    expect(latest!.sources[0].url).toBe('https://example.com/c');
+  });
+});
+
+describe('pending provider switch', () => {
+  it('upserts and clears pending provider switch', () => {
+    setPendingProviderSwitch({
+      chat_jid: 'group@g.us',
+      group_folder: 'main',
+      from_provider: 'codex',
+      to_provider: 'claude',
+      original_prompt: 'original prompt',
+      status: 'pending',
+      requested_at: '2025-01-01T00:00:00.000Z',
+      expires_at: '2025-01-01T00:10:00.000Z',
+    });
+
+    let pending = getPendingProviderSwitch('group@g.us');
+    expect(pending).toBeDefined();
+    expect(pending!.from_provider).toBe('codex');
+    expect(pending!.to_provider).toBe('claude');
+
+    setPendingProviderSwitch({
+      chat_jid: 'group@g.us',
+      group_folder: 'main',
+      from_provider: 'codex',
+      to_provider: 'claude',
+      original_prompt: 'updated prompt',
+      status: 'pending',
+      requested_at: '2025-01-01T00:01:00.000Z',
+      expires_at: '2025-01-01T00:11:00.000Z',
+    });
+
+    pending = getPendingProviderSwitch('group@g.us');
+    expect(pending).toBeDefined();
+    expect(pending!.original_prompt).toBe('updated prompt');
+
+    clearPendingProviderSwitch('group@g.us');
+    expect(getPendingProviderSwitch('group@g.us')).toBeUndefined();
   });
 });

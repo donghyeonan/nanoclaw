@@ -5,7 +5,16 @@ import path from 'path';
 import { ASSISTANT_NAME, DATA_DIR, STORE_DIR } from './config.js';
 import { isValidGroupFolder } from './group-folder.js';
 import { logger } from './logger.js';
-import { NewMessage, RegisteredGroup, ScheduledTask, TaskRunLog } from './types.js';
+import {
+  EvidenceSource,
+  MessageEvidenceRecord,
+  ModelProvider,
+  NewMessage,
+  PendingProviderSwitch,
+  RegisteredGroup,
+  ScheduledTask,
+  TaskRunLog,
+} from './types.js';
 
 let db: Database.Database;
 
@@ -77,6 +86,32 @@ function createSchema(database: Database.Database): void {
       container_config TEXT,
       requires_trigger INTEGER DEFAULT 1
     );
+
+    CREATE TABLE IF NOT EXISTS message_evidence (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_jid TEXT NOT NULL,
+      group_folder TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      response_text TEXT NOT NULL,
+      cause_effect TEXT,
+      sources_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_message_evidence_chat_time
+      ON message_evidence(chat_jid, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS pending_provider_switch (
+      chat_jid TEXT PRIMARY KEY,
+      group_folder TEXT NOT NULL,
+      from_provider TEXT NOT NULL,
+      to_provider TEXT NOT NULL,
+      original_prompt TEXT NOT NULL,
+      status TEXT NOT NULL,
+      requested_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_provider_switch_expiry
+      ON pending_provider_switch(expires_at);
   `);
 
   // Add context_mode column if it doesn't exist (migration for existing DBs)
@@ -598,6 +633,135 @@ export function getAllRegisteredGroups(): Record<string, RegisteredGroup> {
     };
   }
   return result;
+}
+
+export function storeMessageEvidence(record: {
+  chat_jid: string;
+  group_folder: string;
+  provider: ModelProvider;
+  response_text: string;
+  cause_effect?: string | null;
+  sources: EvidenceSource[];
+  created_at?: string;
+}): void {
+  db.prepare(
+    `
+    INSERT INTO message_evidence (
+      chat_jid, group_folder, provider, response_text, cause_effect, sources_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+  `,
+  ).run(
+    record.chat_jid,
+    record.group_folder,
+    record.provider,
+    record.response_text,
+    record.cause_effect ?? null,
+    JSON.stringify(record.sources || []),
+    record.created_at || new Date().toISOString(),
+  );
+}
+
+export function getLatestMessageEvidence(
+  chatJid: string,
+): MessageEvidenceRecord | undefined {
+  const row = db.prepare(
+    `
+    SELECT id, chat_jid, group_folder, provider, response_text, cause_effect, sources_json, created_at
+    FROM message_evidence
+    WHERE chat_jid = ?
+    ORDER BY created_at DESC
+    LIMIT 1
+  `,
+  ).get(chatJid) as
+    | {
+        id: number;
+        chat_jid: string;
+        group_folder: string;
+        provider: ModelProvider;
+        response_text: string;
+        cause_effect: string | null;
+        sources_json: string;
+        created_at: string;
+      }
+    | undefined;
+
+  if (!row) return undefined;
+  return {
+    id: row.id,
+    chat_jid: row.chat_jid,
+    group_folder: row.group_folder,
+    provider: row.provider,
+    response_text: row.response_text,
+    cause_effect: row.cause_effect,
+    sources: safeParseSources(row.sources_json),
+    created_at: row.created_at,
+  };
+}
+
+export function setPendingProviderSwitch(state: PendingProviderSwitch): void {
+  db.prepare(
+    `
+    INSERT OR REPLACE INTO pending_provider_switch (
+      chat_jid, group_folder, from_provider, to_provider, original_prompt, status, requested_at, expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  ).run(
+    state.chat_jid,
+    state.group_folder,
+    state.from_provider,
+    state.to_provider,
+    state.original_prompt,
+    state.status,
+    state.requested_at,
+    state.expires_at,
+  );
+}
+
+export function getPendingProviderSwitch(
+  chatJid: string,
+): PendingProviderSwitch | undefined {
+  const row = db.prepare(
+    `
+    SELECT chat_jid, group_folder, from_provider, to_provider, original_prompt, status, requested_at, expires_at
+    FROM pending_provider_switch
+    WHERE chat_jid = ?
+  `,
+  ).get(chatJid) as
+    | {
+        chat_jid: string;
+        group_folder: string;
+        from_provider: ModelProvider;
+        to_provider: ModelProvider;
+        original_prompt: string;
+        status: 'pending' | 'approved' | 'rejected' | 'expired';
+        requested_at: string;
+        expires_at: string;
+      }
+    | undefined;
+  if (!row) return undefined;
+  return {
+    chat_jid: row.chat_jid,
+    group_folder: row.group_folder,
+    from_provider: row.from_provider,
+    to_provider: row.to_provider,
+    original_prompt: row.original_prompt,
+    status: row.status,
+    requested_at: row.requested_at,
+    expires_at: row.expires_at,
+  };
+}
+
+export function clearPendingProviderSwitch(chatJid: string): void {
+  db.prepare('DELETE FROM pending_provider_switch WHERE chat_jid = ?').run(chatJid);
+}
+
+function safeParseSources(raw: string): EvidenceSource[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 // --- JSON migration ---
