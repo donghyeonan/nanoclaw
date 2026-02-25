@@ -12,6 +12,7 @@ import path from 'path';
 import Database from 'better-sqlite3';
 
 import { STORE_DIR } from '../src/config.js';
+import { readEnvFile } from '../src/env.js';
 import { logger } from '../src/logger.js';
 import {
   getPlatform,
@@ -98,6 +99,11 @@ export async function run(_args: string[]): Promise<void> {
   let credentials = 'missing';
   let hasClaudeOAuth = false;
   let hasAnthropicApiKey = false;
+  const envConfig = readEnvFile(['CODEX_HOME', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_ONLY']);
+  const telegramToken = process.env.TELEGRAM_BOT_TOKEN || envConfig.TELEGRAM_BOT_TOKEN || '';
+  const telegramOnly =
+    (process.env.TELEGRAM_ONLY || envConfig.TELEGRAM_ONLY || 'false').toLowerCase() === 'true';
+  const telegramAuth = telegramToken ? 'configured' : 'missing';
   let codexHomeFromEnvFile: string | undefined;
   const envFile = path.join(projectRoot, '.env');
   if (fs.existsSync(envFile)) {
@@ -112,7 +118,7 @@ export async function run(_args: string[]): Promise<void> {
     }
   }
 
-  const codexHomeEnv = process.env.CODEX_HOME || codexHomeFromEnvFile;
+  const codexHomeEnv = process.env.CODEX_HOME || codexHomeFromEnvFile || envConfig.CODEX_HOME;
   const codexHome =
     codexHomeEnv && codexHomeEnv.startsWith('~/')
       ? path.join(homeDir, codexHomeEnv.slice(2))
@@ -148,6 +154,7 @@ export async function run(_args: string[]): Promise<void> {
 
   // 5. Check registered groups (using better-sqlite3, not sqlite3 CLI)
   let registeredGroups = 0;
+  let telegramRegisteredGroups = 0;
   const dbPath = path.join(STORE_DIR, 'messages.db');
   if (fs.existsSync(dbPath)) {
     try {
@@ -156,6 +163,10 @@ export async function run(_args: string[]): Promise<void> {
         .prepare('SELECT COUNT(*) as count FROM registered_groups')
         .get() as { count: number };
       registeredGroups = row.count;
+      const telegramRow = db.prepare(
+        "SELECT COUNT(*) as count FROM registered_groups WHERE jid LIKE 'tg:%'",
+      ).get() as { count: number };
+      telegramRegisteredGroups = telegramRow.count;
       db.close();
     } catch {
       // Table might not exist
@@ -173,13 +184,24 @@ export async function run(_args: string[]): Promise<void> {
   }
 
   // Determine overall status
-  const status =
-    service === 'running' &&
-    credentials === 'configured' &&
-    whatsappAuth !== 'not_found' &&
-    registeredGroups > 0
-      ? 'success'
-      : 'failed';
+  let status = 'failed';
+  if (telegramOnly) {
+    status =
+      service === 'running' &&
+      credentials === 'configured' &&
+      telegramAuth === 'configured' &&
+      telegramRegisteredGroups > 0
+        ? 'success'
+        : 'failed';
+  } else {
+    status =
+      service === 'running' &&
+      credentials === 'configured' &&
+      whatsappAuth !== 'not_found' &&
+      registeredGroups > 0
+        ? 'success'
+        : 'failed';
+  }
 
   logger.info({ status }, 'Verification complete');
 
@@ -188,7 +210,10 @@ export async function run(_args: string[]): Promise<void> {
     CONTAINER_RUNTIME: containerRuntime,
     CREDENTIALS: credentials,
     WHATSAPP_AUTH: whatsappAuth,
+    TELEGRAM_ONLY: String(telegramOnly),
+    TELEGRAM_AUTH: telegramAuth,
     REGISTERED_GROUPS: registeredGroups,
+    TELEGRAM_REGISTERED_GROUPS: telegramRegisteredGroups,
     MOUNT_ALLOWLIST: mountAllowlist,
     STATUS: status,
     LOG: 'logs/setup.log',

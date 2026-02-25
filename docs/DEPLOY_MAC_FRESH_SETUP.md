@@ -6,7 +6,7 @@ This runbook is for moving NanoClaw from a development Mac to a different Mac se
 
 - Strategy: development Mac does `commit/push`, server Mac does `clone + setup + auth + service`.
 - Runtime: use Docker on server.
-- Critical cutover rule: stop the old instance before starting the new one with the same WhatsApp account.
+- Critical cutover rule: stop the old instance before starting the new one with the same Telegram bot token (or the same WhatsApp account in mixed mode).
 
 ## 1. Development Mac: branch, commit, push
 
@@ -73,6 +73,8 @@ DEFAULT_SEARCH_POLICY=health_only
 OAUTH_ONLY=true
 CODEX_HOME=/Users/<SERVER_USER>/.codex
 CLAUDE_CODE_OAUTH_TOKEN=<YOUR_CLAUDE_OAUTH_TOKEN>
+TELEGRAM_BOT_TOKEN=<YOUR_TELEGRAM_BOT_TOKEN>
+TELEGRAM_ONLY=true
 EOF_ENV
 chmod 600 .env
 ```
@@ -90,7 +92,7 @@ npm run setup -- --step environment
 npm run setup -- --step container -- --runtime docker
 ```
 
-## 3. Cutover (minimize downtime)
+## 3. Cutover (Telegram-only, minimize downtime)
 
 1. Stop old Mac instance first:
 
@@ -98,25 +100,23 @@ npm run setup -- --step container -- --runtime docker
 launchctl unload ~/Library/LaunchAgents/com.nanoclaw.plist || true
 ```
 
-2. Authenticate WhatsApp on server Mac:
-
-GUI mode:
+2. Validate Telegram bot token:
 
 ```bash
-npm run setup -- --step whatsapp-auth -- --method qr-browser
+npm run setup -- --step telegram-auth
 ```
 
-Headless mode:
+3. Get main chat ID from Telegram:
 
-```bash
-npm run setup -- --step whatsapp-auth -- --method pairing-code -- --phone <PHONE_WITH_COUNTRY_CODE_NO_PLUS>
-```
+- Open your bot and send `/chatid`.
+- Use the returned value in `tg:<chat_id>` format.
+- If you use group chats, disable BotFather **Group Privacy** so the bot can read non-command messages.
 
-3. Register main channel:
+4. Register main channel:
 
 ```bash
 npm run setup -- --step register -- \
-  --jid "<YOUR_PHONE_NUMBER>@s.whatsapp.net" \
+  --jid "tg:<CHAT_ID_FROM_/chatid>" \
   --name "Main" \
   --trigger "@Andy" \
   --folder "main" \
@@ -124,7 +124,7 @@ npm run setup -- --step register -- \
   --assistant-name "Andy"
 ```
 
-4. Set up and start service:
+5. Set up and start service:
 
 ```bash
 npm run setup -- --step service
@@ -147,7 +147,7 @@ tail -f logs/nanoclaw.error.log
 ```
 
 3. Smoke tests:
-- Send `@Andy` in your chat and verify normal response.
+- Send a normal message in Telegram main chat and verify response.
 - Force/observe Codex failure path and verify fallback approval flow.
 - Ask for evidence (`source`, `pmid`, `references`) and verify latest evidence retrieval.
 
@@ -201,6 +201,8 @@ launchctl load ~/Library/LaunchAgents/com.nanoclaw.plist
   - `OAUTH_ONLY=true`
   - `CODEX_HOME`
   - `CLAUDE_CODE_OAUTH_TOKEN`
+  - `TELEGRAM_BOT_TOKEN`
+  - `TELEGRAM_ONLY=true` (for Telegram-only deployment)
 - API-key authentication paths are operationally ignored in OAuth-only mode.
 - Keep `reference/*.md` in Git so evidence context works on server.
 

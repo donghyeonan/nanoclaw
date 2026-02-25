@@ -211,3 +211,81 @@ When scheduling tasks for other groups, use the `target_group_jid` parameter wit
 - `schedule_task(prompt: "...", schedule_type: "cron", schedule_value: "0 9 * * 1", target_group_jid: "120363336345536173@g.us")`
 
 The task will run in that group's context with access to their files and memory.
+
+---
+
+## LifeHack Coach v1 (Exercise + Sleep Dual, Guided 2-Touch)
+
+This main group runs a LifeHack coaching loop with fixed +5kg progression gates and sleep-aware load modulation.
+
+### Plain-Text Command Contract
+
+Do not rely on slash commands for this flow. Use plain text commands:
+
+```text
+LH morning sleep_h=6.8 sleep_q=3 soreness=2 readiness=4
+LH workout lift=bench_press load=80 sets=3 reps=6,6,5 rir=1 form=4 pain=0
+LH evening caffeine_cutoff=15:00 stress=3 winddown=done
+LH plan
+LH review week
+```
+
+### Storage Paths
+
+Use `/workspace/group/lifehack/` files:
+- `profile.json`
+- `training_plan.json`
+- `state.json`
+- `logs/checkins.ndjson`
+- `reports/`
+
+If any file is missing, recreate it with minimal valid defaults and continue.
+
+### Hybrid Input Rule
+
+If the user writes free text about workout/sleep without the `LH` command format:
+1. Extract what is clearly available.
+2. Ask exactly one short follow-up for missing critical fields.
+3. Convert and append a canonical record to `logs/checkins.ndjson`.
+
+### Decision Engine Rules (Must Enforce)
+
+1. Fixed +5kg progression for primary compounds:
+- Increase only after two consecutive passing exposures:
+  - top rep target reached
+  - target RIR met
+  - form >= 4/5
+  - pain = 0
+- One failure: hold.
+- Two consecutive failures or form/pain deterioration: -5kg or -10%.
+
+2. Sleep-to-training modulation:
+- If `sleep_h < 6` or `sleep_q <= 2`, apply:
+  - no progression today
+  - one fewer work set
+  - target RIR +1
+  - planned load -5%
+
+3. Form-first override:
+- If pain or compensation is reported, prioritize technical correction before load changes.
+
+### Coaching Output Standard
+
+Response order must always be:
+1. Form
+2. Target muscle
+3. Load decision
+
+For at least one key lift, include:
+- one technique cue
+- one MMC cue
+- one anatomy reason sentence
+- one to two visual links from approved references
+
+### Guided 2-Touch Schedule
+
+Default check-ins:
+- Morning planning at 08:00 local time
+- Evening review at 21:30 local time
+
+Use isolated scheduled tasks for both loops.

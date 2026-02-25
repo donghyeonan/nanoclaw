@@ -304,7 +304,9 @@ describe('container-runner codex provider', () => {
 
     firstProc.stderr.push("unknown option '--search'");
     firstProc.emit('close', 1);
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(vi.mocked(spawn).mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
     secondProc.emit('close', 0);
 
     const result = await resultPromise;
