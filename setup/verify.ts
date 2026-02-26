@@ -2,7 +2,7 @@
  * Step: verify — End-to-end health check of the full installation.
  * Replaces 09-verify.sh
  *
- * Uses better-sqlite3 directly (no sqlite3 CLI), platform-aware service checks.
+ * Uses better-sqlite3 primarily, with sqlite3 CLI fallback for local ABI mismatch cases.
  */
 import { execSync } from 'child_process';
 import fs from 'fs';
@@ -12,6 +12,7 @@ import path from 'path';
 import Database from 'better-sqlite3';
 
 import { STORE_DIR } from '../src/config.js';
+import { hasCodexOAuthCredentials } from '../src/codex-auth.js';
 import { readEnvFile } from '../src/env.js';
 import { logger } from '../src/logger.js';
 import {
@@ -99,17 +100,33 @@ export async function run(_args: string[]): Promise<void> {
   let credentials = 'missing';
   let hasClaudeOAuth = false;
   let hasAnthropicApiKey = false;
-  const envConfig = readEnvFile(['CODEX_HOME', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_ONLY']);
+  const envConfig = readEnvFile([
+    'CODEX_HOME',
+    'TELEGRAM_BOT_TOKEN',
+    'TELEGRAM_ONLY',
+    'DEFAULT_MODEL_PROVIDER',
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'ANTHROPIC_API_KEY',
+  ]);
   const telegramToken = process.env.TELEGRAM_BOT_TOKEN || envConfig.TELEGRAM_BOT_TOKEN || '';
   const telegramOnly =
     (process.env.TELEGRAM_ONLY || envConfig.TELEGRAM_ONLY || 'false').toLowerCase() === 'true';
+  const defaultModelProvider =
+    (process.env.DEFAULT_MODEL_PROVIDER || envConfig.DEFAULT_MODEL_PROVIDER || 'codex')
+      .toLowerCase() === 'claude'
+      ? 'claude'
+      : 'codex';
   const telegramAuth = telegramToken ? 'configured' : 'missing';
   let codexHomeFromEnvFile: string | undefined;
   const envFile = path.join(projectRoot, '.env');
   if (fs.existsSync(envFile)) {
     const envContent = fs.readFileSync(envFile, 'utf-8');
-    hasClaudeOAuth = /^CLAUDE_CODE_OAUTH_TOKEN=/m.test(envContent);
-    hasAnthropicApiKey = /^ANTHROPIC_API_KEY=/m.test(envContent);
+    hasClaudeOAuth = Boolean(
+      process.env.CLAUDE_CODE_OAUTH_TOKEN || envConfig.CLAUDE_CODE_OAUTH_TOKEN,
+    );
+    hasAnthropicApiKey = Boolean(
+      process.env.ANTHROPIC_API_KEY || envConfig.ANTHROPIC_API_KEY,
+    );
     const codexHomeMatch = envContent.match(/^CODEX_HOME=(.+)$/m);
     if (codexHomeMatch?.[1]) {
       codexHomeFromEnvFile = codexHomeMatch[1]
@@ -128,8 +145,7 @@ export async function run(_args: string[]): Promise<void> {
   if (fs.existsSync(codexAuthPath)) {
     try {
       const raw = fs.readFileSync(codexAuthPath, 'utf-8');
-      const parsed = JSON.parse(raw) as { auth_mode?: string };
-      hasCodexOAuth = parsed.auth_mode === 'chatgpt';
+      hasCodexOAuth = hasCodexOAuthCredentials(raw);
     } catch {
       hasCodexOAuth = false;
     }
@@ -144,6 +160,8 @@ export async function run(_args: string[]): Promise<void> {
   } else if (hasAnthropicApiKey) {
     credentials = 'api_key_only_ignored';
   }
+  const credentialsOkForPrimary =
+    defaultModelProvider === 'claude' ? hasClaudeOAuth : hasCodexOAuth;
 
   // 4. Check WhatsApp auth
   let whatsappAuth = 'not_found';
@@ -168,8 +186,32 @@ export async function run(_args: string[]): Promise<void> {
       ).get() as { count: number };
       telegramRegisteredGroups = telegramRow.count;
       db.close();
-    } catch {
-      // Table might not exist
+    } catch (err) {
+      logger.warn(
+        { dbPath, err },
+        'Failed to read registered_groups during verify',
+      );
+      try {
+        const countOutput = execSync(
+          `sqlite3 ${JSON.stringify(dbPath)} "SELECT COUNT(*) FROM registered_groups"`,
+          { encoding: 'utf-8' },
+        ).trim();
+        const tgCountOutput = execSync(
+          `sqlite3 ${JSON.stringify(dbPath)} "SELECT COUNT(*) FROM registered_groups WHERE jid LIKE 'tg:%'"`,
+          { encoding: 'utf-8' },
+        ).trim();
+        registeredGroups = Number.parseInt(countOutput, 10) || 0;
+        telegramRegisteredGroups = Number.parseInt(tgCountOutput, 10) || 0;
+        logger.info(
+          { registeredGroups, telegramRegisteredGroups },
+          'Recovered registered_groups counts via sqlite3 fallback',
+        );
+      } catch (fallbackErr) {
+        logger.warn(
+          { dbPath, err: fallbackErr },
+          'sqlite3 fallback also failed during verify',
+        );
+      }
     }
   }
 
@@ -188,7 +230,7 @@ export async function run(_args: string[]): Promise<void> {
   if (telegramOnly) {
     status =
       service === 'running' &&
-      credentials === 'configured' &&
+      credentialsOkForPrimary &&
       telegramAuth === 'configured' &&
       telegramRegisteredGroups > 0
         ? 'success'
@@ -196,7 +238,7 @@ export async function run(_args: string[]): Promise<void> {
   } else {
     status =
       service === 'running' &&
-      credentials === 'configured' &&
+      credentialsOkForPrimary &&
       whatsappAuth !== 'not_found' &&
       registeredGroups > 0
         ? 'success'
@@ -210,6 +252,7 @@ export async function run(_args: string[]): Promise<void> {
     CONTAINER_RUNTIME: containerRuntime,
     CREDENTIALS: credentials,
     WHATSAPP_AUTH: whatsappAuth,
+    DEFAULT_MODEL_PROVIDER: defaultModelProvider,
     TELEGRAM_ONLY: String(telegramOnly),
     TELEGRAM_AUTH: telegramAuth,
     REGISTERED_GROUPS: registeredGroups,

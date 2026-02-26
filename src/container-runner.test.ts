@@ -97,7 +97,11 @@ vi.mock('child_process', async () => {
   };
 });
 
-import { runContainerAgent, ContainerOutput } from './container-runner.js';
+import {
+  _resetCodexCompatibilityCacheForTests,
+  runContainerAgent,
+  ContainerOutput,
+} from './container-runner.js';
 import type { RegisteredGroup } from './types.js';
 
 const testGroup: RegisteredGroup = {
@@ -224,6 +228,7 @@ describe('container-runner timeout behavior', () => {
 describe('container-runner codex provider', () => {
   beforeEach(() => {
     fakeProc = createFakeProcess();
+    _resetCodexCompatibilityCacheForTests();
     vi.mocked(spawn).mockClear();
     vi.mocked(spawn).mockImplementation(
       () => fakeProc as unknown as ReturnType<typeof spawn>,
@@ -317,5 +322,161 @@ describe('container-runner codex provider', () => {
     const secondArgs = vi.mocked(spawn).mock.calls[1][1] as string[];
     expect(firstArgs).toContain('--search');
     expect(secondArgs).not.toContain('--search');
+  });
+
+  it('retries without --ask-for-approval when codex does not support the flag', async () => {
+    const firstProc = createFakeProcess();
+    const secondProc = createFakeProcess();
+    vi.mocked(spawn)
+      .mockImplementationOnce(
+        () => firstProc as unknown as ReturnType<typeof spawn>,
+      )
+      .mockImplementationOnce(
+        () => secondProc as unknown as ReturnType<typeof spawn>,
+      );
+
+    const resultPromise = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'off',
+      },
+      () => {},
+    );
+
+    firstProc.stderr.push("error: unexpected argument '--ask-for-approval' found");
+    firstProc.stdin.emit('error', new Error('write EPIPE'));
+    firstProc.emit('close', 2);
+    await vi.waitFor(() => {
+      expect(vi.mocked(spawn).mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+    secondProc.emit('close', 0);
+
+    const result = await resultPromise;
+    expect(result.status).toBe('success');
+
+    const firstArgs = vi.mocked(spawn).mock.calls[0][1] as string[];
+    const secondArgs = vi.mocked(spawn).mock.calls[1][1] as string[];
+    expect(firstArgs).toContain('--ask-for-approval');
+    expect(secondArgs).not.toContain('--ask-for-approval');
+  });
+
+  it('disables --search too when ask-for-approval is unsupported on legacy codex', async () => {
+    const firstProc = createFakeProcess();
+    const secondProc = createFakeProcess();
+    vi.mocked(spawn)
+      .mockImplementationOnce(
+        () => firstProc as unknown as ReturnType<typeof spawn>,
+      )
+      .mockImplementationOnce(
+        () => secondProc as unknown as ReturnType<typeof spawn>,
+      );
+
+    const resultPromise = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'on',
+      },
+      () => {},
+    );
+
+    firstProc.stderr.push("error: unexpected argument '--ask-for-approval' found");
+    firstProc.stdin.emit('error', new Error('write EPIPE'));
+    firstProc.emit('close', 2);
+    await vi.waitFor(() => {
+      expect(vi.mocked(spawn).mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+    secondProc.emit('close', 0);
+
+    const result = await resultPromise;
+    expect(result.status).toBe('success');
+    expect(result.result).toContain('검색 비활성 상태');
+
+    const firstArgs = vi.mocked(spawn).mock.calls[0][1] as string[];
+    const secondArgs = vi.mocked(spawn).mock.calls[1][1] as string[];
+    expect(firstArgs).toContain('--search');
+    expect(secondArgs).not.toContain('--search');
+    expect(secondArgs).not.toContain('--ask-for-approval');
+  });
+
+  it('caches unsupported ask-for-approval and skips probe on next run', async () => {
+    const firstProc = createFakeProcess();
+    const secondProc = createFakeProcess();
+    const thirdProc = createFakeProcess();
+    vi.mocked(spawn)
+      .mockImplementationOnce(
+        () => firstProc as unknown as ReturnType<typeof spawn>,
+      )
+      .mockImplementationOnce(
+        () => secondProc as unknown as ReturnType<typeof spawn>,
+      )
+      .mockImplementationOnce(
+        () => thirdProc as unknown as ReturnType<typeof spawn>,
+      );
+
+    const firstRun = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'off',
+      },
+      () => {},
+    );
+    firstProc.stderr.push("error: unexpected argument '--ask-for-approval' found");
+    firstProc.stdin.emit('error', new Error('write EPIPE'));
+    firstProc.emit('close', 2);
+    await vi.waitFor(() => {
+      expect(vi.mocked(spawn).mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+    secondProc.emit('close', 0);
+    await firstRun;
+
+    const secondRun = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'off',
+      },
+      () => {},
+    );
+    thirdProc.emit('close', 0);
+    await secondRun;
+
+    const thirdArgs = vi.mocked(spawn).mock.calls[2][1] as string[];
+    expect(thirdArgs).not.toContain('--ask-for-approval');
+  });
+
+  it('accepts codex auth.json token bundle format without auth_mode', async () => {
+    vi.mocked(fs.readFileSync).mockImplementation((target) => {
+      const p = String(target);
+      if (p.endsWith('/auth.json')) {
+        return JSON.stringify({
+          tokens: {
+            id_token: 'id-token',
+            access_token: 'access-token',
+          },
+        });
+      }
+      return 'codex result';
+    });
+
+    const resultPromise = runContainerAgent(
+      testGroup,
+      {
+        ...testInput,
+        provider: 'codex',
+        searchPolicy: 'off',
+      },
+      () => {},
+    );
+
+    fakeProc.emit('close', 0);
+    const result = await resultPromise;
+    expect(result.status).toBe('success');
   });
 });

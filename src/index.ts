@@ -78,11 +78,45 @@ const queue = new GroupQueue();
 const EVIDENCE_REQUEST_PATTERN = /(근거|출처|pmid|reference|references|source|sources|논문)/i;
 const FALLBACK_APPROVAL_PATTERN = /^(승인|확인|yes|y|ok|오케이|전환)$/i;
 const FALLBACK_REQUEST_TTL_MS = 10 * 60 * 1000;
+const HEALTH_NUDGE_COOLDOWN_MS = 48 * 60 * 60 * 1000;
+const HEALTH_NUDGE_STATE_KEY_PREFIX = 'health_nudge_cooldown:';
 const REFERENCE_DIR = path.join(process.cwd(), 'reference');
 
 interface ParsedEvidence {
   sources: EvidenceSource[];
   causeEffect?: string;
+}
+
+type HealthNudgeTopic =
+  | 'sleep'
+  | 'pain_posture'
+  | 'sugar'
+  | 'sodium'
+  | 'hydration'
+  | 'sitting';
+
+interface HealthNudge {
+  topic: HealthNudgeTopic;
+  line: string;
+}
+
+const HEALTH_NUDGE_LINES: Record<HealthNudgeTopic, string> = {
+  sleep:
+    '짧은 코치: 오늘은 카페인 컷오프를 취침 6시간 전으로 지키고 취침 2시간 전엔 식사를 가볍게 마무리하세요.',
+  pain_posture:
+    '짧은 코치: 통증이나 자세 이슈가 있으면 45분 집중 후 2~5분 걷기와 중립 자세 리셋만 반복하세요.',
+  sugar:
+    '짧은 코치: 오늘 당류는 남은 식사에서 단맛 음료·디저트를 빼고 단백질과 섬유질 중심으로 마감하세요.',
+  sodium:
+    '짧은 코치: 나트륨이 높았다면 다음 끼니는 국물·가공식품을 줄이고 물을 나눠 마셔 균형을 맞추세요.',
+  hydration:
+    '짧은 코치: 수분은 한 번에 몰아 마시기보다 다음 2시간에 300~500ml씩 나눠 보충하세요.',
+  sitting:
+    '짧은 코치: 오래 앉아 있었다면 지금 2~5분만 걷고 이후엔 45분마다 짧은 움직임으로 끊어주세요.',
+};
+
+function healthNudgeStateKey(chatJid: string): string {
+  return `${HEALTH_NUDGE_STATE_KEY_PREFIX}${chatJid}`;
 }
 
 function isEvidenceRequest(text: string): boolean {
@@ -102,6 +136,79 @@ function parseContextPackCommand(text: string): 'status' | 'refresh' | null {
   if (normalized === 'lh context status') return 'status';
   if (normalized === 'lh context refresh') return 'refresh';
   return null;
+}
+
+export function _detectHealthNudgeTopic(text: string): HealthNudgeTopic | null {
+  const normalized = stripTriggerPrefix(text).toLowerCase();
+  if (normalized.startsWith('lh ')) return null;
+
+  if (
+    /커피|카페인|야식|수면|잠|불면|늦게\s*자|못\s*자|sleep|caffeine|insomnia|late\s*night/.test(normalized)
+  ) {
+    return 'sleep';
+  }
+  if (
+    /허리|목|어깨|거북목|자세|통증|pain|posture|back\s*pain|neck\s*pain|shoulder/.test(normalized)
+  ) {
+    return 'pain_posture';
+  }
+  if (/당류|설탕|당\b|디저트|단것|sugar|sweet|dessert/.test(normalized)) {
+    return 'sugar';
+  }
+  if (/나트륨|염분|짜게|국물|sodium|salt|salty/.test(normalized)) {
+    return 'sodium';
+  }
+  if (/수분|물\b|목말|hydration|dehydrat|thirst/.test(normalized)) {
+    return 'hydration';
+  }
+  if (
+    /오래\s*앉|앉아\s*있|앉아있|sedentary|sitting|sit\s*all\s*day|desk\s*for/.test(normalized)
+  ) {
+    return 'sitting';
+  }
+  return null;
+}
+
+export function _parseHealthNudgeCooldownState(raw: string | undefined): {
+  state: Partial<Record<HealthNudgeTopic, string>>;
+  parseOk: boolean;
+} {
+  if (!raw) return { state: {}, parseOk: true };
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return { state: {}, parseOk: false };
+    const state: Partial<Record<HealthNudgeTopic, string>> = {};
+    for (const topic of Object.keys(HEALTH_NUDGE_LINES) as HealthNudgeTopic[]) {
+      const value = parsed[topic];
+      if (typeof value !== 'string') continue;
+      const ts = Date.parse(value);
+      if (!Number.isFinite(ts)) continue;
+      state[topic] = new Date(ts).toISOString();
+    }
+    return { state, parseOk: true };
+  } catch {
+    return { state: {}, parseOk: false };
+  }
+}
+
+export function _maybeNudgeForTest(args: {
+  latestUserText: string;
+  chatJid: string;
+  now: Date;
+  cooldownState: Partial<Record<HealthNudgeTopic, string>>;
+}): HealthNudge | null {
+  const topic = _detectHealthNudgeTopic(args.latestUserText);
+  if (!topic) return null;
+  const lastSent = args.cooldownState[topic];
+  if (lastSent) {
+    const lastSentMs = Date.parse(lastSent);
+    if (!Number.isFinite(lastSentMs)) return null;
+    if (args.now.getTime() - lastSentMs < HEALTH_NUDGE_COOLDOWN_MS) return null;
+  }
+  return {
+    topic,
+    line: HEALTH_NUDGE_LINES[topic],
+  };
 }
 
 function isTrainingDecisionPrompt(text: string): boolean {
@@ -591,6 +698,34 @@ async function processGroupMessages(chatJid: string): Promise<boolean> {
 
   await channel.setTyping?.(chatJid, false);
   if (idleTimer) clearTimeout(idleTimer);
+
+  if (output.status !== 'error' && !hadError && outputSentToUser) {
+    const cooldownKey = healthNudgeStateKey(chatJid);
+    const cooldown = _parseHealthNudgeCooldownState(getRouterState(cooldownKey));
+    if (!cooldown.parseOk) {
+      logger.warn(
+        { chatJid },
+        'Invalid health nudge cooldown state detected; resetting and skipping nudge for this turn',
+      );
+      setRouterState(cooldownKey, JSON.stringify({}));
+    } else {
+      const nudge = _maybeNudgeForTest({
+        latestUserText,
+        chatJid,
+        now: new Date(),
+        cooldownState: cooldown.state,
+      });
+      if (nudge) {
+        try {
+          await channel.sendMessage(chatJid, nudge.line);
+          cooldown.state[nudge.topic] = new Date().toISOString();
+          setRouterState(cooldownKey, JSON.stringify(cooldown.state));
+        } catch (err) {
+          logger.warn({ chatJid, err }, 'Failed to send conversational micro-nudge');
+        }
+      }
+    }
+  }
 
   if (output.status === 'error' || hadError) {
     if (

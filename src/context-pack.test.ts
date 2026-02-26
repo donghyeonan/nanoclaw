@@ -245,4 +245,30 @@ describe('context-pack', () => {
     expect(typeof state.generation_id).toBe('string');
     expect(typeof state.updated_at).toBe('string');
   });
+
+  it('classifies lifestyle nutrition and posture keys into recovery domain', () => {
+    const groupDir = makeGroupDir();
+    createdDirs.push(groupDir);
+
+    const lifehackDir = path.join(groupDir, 'lifehack');
+    writeText(
+      path.join(lifehackDir, 'logs', 'checkins.ndjson'),
+      `${JSON.stringify({
+        timestamp: '2026-02-25T21:30:00.000Z',
+        type: 'evening',
+        water_ml: 2200,
+        sugar_g: 25,
+        sodium_mg: 1800,
+        sit_breaks: 6,
+      })}\n`,
+    );
+
+    refreshContextPackAtGroupDir(groupDir, { now: TEST_NOW });
+
+    const recentRaw = fs.readFileSync(path.join(groupDir, 'context-pack', 'recent.ndjson'), 'utf-8');
+    const lines = recentRaw.split('\n').map((line) => line.trim()).filter(Boolean);
+    const parsed = lines.map((line) => JSON.parse(line) as { domain?: string });
+
+    expect(parsed.some((entry) => entry.domain === 'recovery')).toBe(true);
+  });
 });

@@ -110,7 +110,7 @@ export const TELEGRAM_ONLY =
 export const CONTEXT_PACK_ENABLED =
   (process.env.CONTEXT_PACK_ENABLED || envConfig.CONTEXT_PACK_ENABLED || 'true').toLowerCase() !== 'false';
 export const CONTEXT_PACK_NOMINAL_TOKEN_BUDGET = parseInt(
-  process.env.CONTEXT_PACK_NOMINAL_TOKEN_BUDGET || envConfig.CONTEXT_PACK_NOMINAL_TOKEN_BUDGET || '1400',
+  process.env.CONTEXT_PACK_NOMINAL_TOKEN_BUDGET || envConfig.CONTEXT_PACK_NOMINAL_TOKEN_BUDGET || '3000',
   10,
 );
 export const CONTEXT_PACK_SAFETY_FACTOR = Math.max(

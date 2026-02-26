@@ -13,6 +13,19 @@
     "Improve exercise execution quality and consistency",
     "Improve sleep quality and recovery readiness"
   ],
+  "lifestyle_targets": {
+    "water_goal_ml": 2200,
+    "sugar_max_g": 25,
+    "sodium_max_mg": 2000,
+    "sit_break_every_min": 45,
+    "sleep_posture_default": "left_or_supine",
+    "nudge_policy": {
+      "event_only": true,
+      "one_line": true,
+      "max_topics_per_response": 1,
+      "cooldown_hours": 48
+    }
+  },
   "coaching_preferences": {
     "response_order": [
       "form",

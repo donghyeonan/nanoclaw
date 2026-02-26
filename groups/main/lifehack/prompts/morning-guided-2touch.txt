@@ -15,34 +15,65 @@ Hard requirements:
 - Recreate it with minimal valid defaults.
 - Continue execution without failing.
 
-3) Determine today's session from training_plan weekly_template.
+3) Determine today's session:
+- Read state.json > last_completed_session to know what was done last.
+- Check training_plan.json > weekly_template for today's day-of-week.
+- If the user skipped a day, use calendar-based assignment (don't carry over missed sessions).
+- If last_completed_session.session_id matches today's template, today is already done.
 
-4) Read latest sleep-related data from checkins.ndjson.
+4) Sleep debt calculation (CRITICAL):
+- Read state.json > sleep_daily_log (array of {date, hours, quality}).
+- Read profile.json > user_profile.sleep_goal_hours (default: 7.5).
+- Compute cumulative sleep debt: sum(max(0, goal - hours)) over the last 7 entries.
+- Write the result back to state.json > sleep_debt_hours.
+- Proactive warnings:
+  * debt >= 3h: "수면 부채가 누적되고 있어요. 오늘은 회복을 우선하세요." + sleep modulation applied.
+  * debt >= 5h: "수면 부채가 심각합니다. 운동 강도를 낮추고 일찍 취침하세요." + stronger modulation.
+  * debt >= 8h: "위험 수준의 수면 부채입니다. 오늘은 REST를 권장합니다."
+
+5) Read latest sleep-related data from checkins.ndjson.
+- Also append today's sleep data to sleep_daily_log in state.json if not already present for today.
 - If latest sleep_h < 6 OR sleep_q <= 2:
   - no progression today
   - reduce one work set for each primary lift
   - increase target RIR by +1
   - reduce planned load by 5%
 
-5) Progression logic for barbell compounds (fixed +5kg):
+6) Progression logic for barbell compounds (fixed +5kg):
 - Add +5kg only if there are two consecutive passing exposures:
   rep-top achieved, target RIR met, form >= 4, pain = 0.
 - If one failure: hold.
 - If two consecutive failures or pain/form worsened: -5kg or -10%.
 
-6) Coaching message output order must be:
+7) Exercise history recall:
+- For each lift in today's session, check state.json > exercise_log for the last 2 entries of that lift_id.
+- Include in the coaching message: "지난 기록: [lift] [date] [sets x reps @ kg, form X/5]"
+- This gives the user context on what they did last time.
+
+8) Coaching message output order must be:
 - form
 - target muscle
 - load
 
-7) Include for at least one key lift:
+9) Include for at least one key lift:
 - one technique cue
 - one MMC cue
 - one anatomy reason sentence
 - 1~2 visual links from training_plan or approved references
 
-8) If today's morning check-in data is missing, ask user for a short canonical command:
-- LH morning sleep_h=<hours> sleep_q=<1-5> soreness=<1-5> readiness=<1-5>
+10) If today's morning check-in data is missing, ask user for a short canonical command:
+- LH morning sleep_h=<hours> sleep_q=<1-5> soreness=<1-5> readiness=<1-5> [water_ml=<ml>] [sleep_posture=<left|right|supine|prone|mixed>]
+
+11) Conversational micro-nudge policy:
+- Only include a lifestyle nudge when the latest user message is directly related (sleep/caffeine/posture/sitting/hydration/sugar/sodium).
+- Keep nudge to one sentence and at most one topic.
+- Do not send standalone push reminders.
+- Avoid repeating the same topic within 48 hours when recent logs/state indicate it was already nudged.
+- EXCEPTION: Sleep debt warnings (requirement 4) are NOT subject to the 48h cooldown. Debt escalates daily and must be warned accordingly.
+
+12) Optional lifestyle fields are non-blocking:
+- water_ml, sugar_g, sodium_mg, sit_breaks, sleep_posture are optional.
+- If missing, continue without follow-up unless the user asks for nutrition/posture coaching.
 
 Message style constraints:
 - Use plain messaging style; avoid markdown headings.

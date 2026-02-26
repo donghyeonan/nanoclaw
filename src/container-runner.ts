@@ -18,6 +18,7 @@ import {
   IDLE_TIMEOUT,
   TIMEZONE,
 } from './config.js';
+import { validateCodexAuthJson } from './codex-auth.js';
 import { readEnvFile } from './env.js';
 import { resolveGroupFolderPath, resolveGroupIpcPath } from './group-folder.js';
 import { logger } from './logger.js';
@@ -59,6 +60,14 @@ interface VolumeMount {
   hostPath: string;
   containerPath: string;
   readonly: boolean;
+}
+
+type CodexAskFlagSupport = 'unknown' | 'supported' | 'unsupported';
+let codexAskFlagSupport: CodexAskFlagSupport = 'unknown';
+
+/** @internal - test helper */
+export function _resetCodexCompatibilityCacheForTests(): void {
+  codexAskFlagSupport = 'unknown';
 }
 
 function buildVolumeMounts(
@@ -267,27 +276,20 @@ function validateCodexOAuth(): { ok: boolean; message?: string } {
 
   try {
     const raw = fs.readFileSync(authPath, 'utf-8');
-    const auth = JSON.parse(raw) as { auth_mode?: string; OPENAI_API_KEY?: string | null };
-    if (!auth.auth_mode) {
-      return {
-        ok: false,
-        message: `Codex auth.json exists but auth_mode is missing at ${authPath}.`,
-      };
+    const validation = validateCodexAuthJson(raw);
+    try {
+      const auth = JSON.parse(raw) as { OPENAI_API_KEY?: string | null };
+      if (auth.OPENAI_API_KEY) {
+        logger.warn('OPENAI_API_KEY is present in codex auth.json but ignored because OAuth-only policy is enforced');
+      }
+    } catch {
+      // Ignore optional warning parsing; validation already handles parse result.
     }
-    if (auth.auth_mode !== 'chatgpt') {
-      return {
-        ok: false,
-        message: `Codex auth_mode=${auth.auth_mode} is not allowed. OAuth-only policy requires auth_mode=chatgpt.`,
-      };
-    }
-    if (auth.OPENAI_API_KEY) {
-      logger.warn('OPENAI_API_KEY is present in codex auth.json but ignored because OAuth-only policy is enforced');
-    }
-    return { ok: true };
+    return validation;
   } catch (err) {
     return {
       ok: false,
-      message: `Failed to parse Codex auth.json: ${err instanceof Error ? err.message : String(err)}`,
+      message: `Failed to read Codex auth.json: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }
@@ -372,7 +374,11 @@ async function runCodexAgent(
   const outputFile = path.join(logsDir, `codex-last-${timestamp}.txt`);
   const searchPolicy = resolveSearchPolicy(group, input);
   const requestedSearch = shouldEnableCodexSearch(searchPolicy, input.prompt);
-  const runCodexOnce = async (useSearch: boolean): Promise<{
+  const useAskForApprovalProbe = codexAskFlagSupport !== 'unsupported';
+  const runCodexOnce = async (options: {
+    useSearch: boolean;
+    useAskForApprovalFlag: boolean;
+  }): Promise<{
     code: number | null;
     stdout: string;
     stderr: string;
@@ -381,14 +387,13 @@ async function runCodexAgent(
   }> =>
     new Promise((resolve) => {
       const args = [
-        ...(useSearch ? ['--search'] : []),
+        ...(options.useSearch ? ['--search'] : []),
         'exec',
         '--json',
         '--skip-git-repo-check',
         '--sandbox',
         'workspace-write',
-        '--ask-for-approval',
-        'never',
+        ...(options.useAskForApprovalFlag ? ['--ask-for-approval', 'never'] : []),
         '-C',
         groupDir,
         '--output-last-message',
@@ -400,7 +405,8 @@ async function runCodexAgent(
         {
           group: group.name,
           searchPolicy,
-          enableSearch: useSearch,
+          enableSearch: options.useSearch,
+          askForApprovalFlag: options.useAskForApprovalFlag,
           codexHome: CODEX_HOME,
         },
         'Spawning codex agent',
@@ -431,6 +437,14 @@ async function runCodexAgent(
         stderr += data.toString();
       });
 
+      proc.stdin.on('error', (err) => {
+        stderr += `\n[stdin] ${err.message}`;
+        logger.warn(
+          { group: group.name, err: err.message },
+          'Codex stdin write failed; waiting for process exit',
+        );
+      });
+
       proc.on('error', (err) => {
         resolve({
           code: null,
@@ -445,11 +459,24 @@ async function runCodexAgent(
         resolve({ code, stdout, stderr, sources });
       });
 
-      proc.stdin.write(input.prompt);
-      proc.stdin.end();
+      try {
+        proc.stdin.write(input.prompt);
+        proc.stdin.end();
+      } catch (err) {
+        resolve({
+          code: null,
+          stdout,
+          stderr,
+          sources,
+          spawnError: `Codex stdin write error: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
     });
 
-  const first = await runCodexOnce(requestedSearch);
+  const first = await runCodexOnce({
+    useSearch: requestedSearch,
+    useAskForApprovalFlag: useAskForApprovalProbe,
+  });
   if (first.spawnError) {
     return {
       status: 'error',
@@ -460,8 +487,47 @@ async function runCodexAgent(
   }
 
   let finalRun = first;
+  let askForApprovalFlagDisabled = false;
   let searchDegraded = false;
-  const combinedErrorText = `${first.stdout}\n${first.stderr}`.toLowerCase();
+  let combinedErrorText = `${first.stdout}\n${first.stderr}`.toLowerCase();
+  const askFlagUnsupported =
+    combinedErrorText.includes('--ask-for-approval') &&
+    (combinedErrorText.includes('unknown option') ||
+      combinedErrorText.includes('unknown argument') ||
+      combinedErrorText.includes('unrecognized option') ||
+      combinedErrorText.includes('unexpected argument'));
+
+  if (first.code !== 0 && askFlagUnsupported) {
+    codexAskFlagSupport = 'unsupported';
+    if (requestedSearch) {
+      logger.warn(
+        { group: group.name },
+        'Legacy Codex CLI detected; retrying without --ask-for-approval and --search',
+      );
+      searchDegraded = true;
+    }
+    logger.warn(
+      { group: group.name },
+      'Codex ask-for-approval flag unsupported; retrying without the flag',
+    );
+    askForApprovalFlagDisabled = true;
+    finalRun = await runCodexOnce({
+      useSearch: requestedSearch ? false : requestedSearch,
+      useAskForApprovalFlag: false,
+    });
+    if (finalRun.spawnError) {
+      return {
+        status: 'error',
+        result: null,
+        error: finalRun.spawnError,
+        provider: 'codex',
+      };
+    }
+    combinedErrorText = `${finalRun.stdout}\n${finalRun.stderr}`.toLowerCase();
+  } else if (first.code === 0 && useAskForApprovalProbe && codexAskFlagSupport === 'unknown') {
+    codexAskFlagSupport = 'supported';
+  }
+
   const searchFlagUnsupported =
     combinedErrorText.includes('--search') &&
     (combinedErrorText.includes('unknown option') ||
@@ -469,13 +535,16 @@ async function runCodexAgent(
       combinedErrorText.includes('unrecognized option') ||
       combinedErrorText.includes('unexpected argument'));
 
-  if (requestedSearch && first.code !== 0 && searchFlagUnsupported) {
+  if (requestedSearch && finalRun.code !== 0 && searchFlagUnsupported) {
     logger.warn(
       { group: group.name },
       'Codex search flag unsupported; retrying without --search',
     );
     searchDegraded = true;
-    finalRun = await runCodexOnce(false);
+    finalRun = await runCodexOnce({
+      useSearch: false,
+      useAskForApprovalFlag: !askForApprovalFlagDisabled,
+    });
     if (finalRun.spawnError) {
       return {
         status: 'error',

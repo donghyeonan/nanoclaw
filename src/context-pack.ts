@@ -32,6 +32,26 @@ const DEFAULT_PRINCIPLES = [
   '- Keep raw logs immutable; compact views can be regenerated.',
 ].join('\n');
 
+interface SleepDailyEntry {
+  date: string;
+  hours: number;
+  quality: number;
+}
+
+interface ExerciseSetEntry {
+  reps: number;
+  kg: number;
+  rir: number;
+}
+
+interface ExerciseLogEntry {
+  date: string;
+  session: string;
+  lift_id: string;
+  sets: ExerciseSetEntry[];
+  form_score: number;
+}
+
 interface ContextPackState {
   version: string;
   generation_id: string;
@@ -43,6 +63,13 @@ interface ContextPackState {
     recovery_flag: boolean;
     window_days: number;
   };
+  sleep_daily_log: SleepDailyEntry[];
+  sleep_debt_hours: number;
+  last_completed_session: {
+    date: string | null;
+    session_id: string | null;
+  };
+  exercise_log: ExerciseLogEntry[];
   lifts: Record<string, {
     current_load_kg: number | null;
     pass_streak: number;
@@ -205,13 +232,27 @@ function getBuildOptions(options?: BuildContextPackOptions): Required<BuildConte
   };
 }
 
-function toLayerCaps(nominalTokenBudget: number, safetyFactor: number): LayerCaps {
+// Intent-driven budget profiles: allocate more budget to layers that matter
+// for the current query type. Each value is a fraction of total budget.
+const BUDGET_PROFILES: Record<ContextIntent, { p: number; s: number; r: number; e: number }> = {
+  // Workout: heavy on state (lift streaks, load) and recent (last sessions)
+  workout:  { p: 0.08, s: 0.38, r: 0.32, e: 0.22 },
+  // Sleep: heavy on recent (multi-day trend) and evidence
+  sleep:    { p: 0.08, s: 0.22, r: 0.40, e: 0.30 },
+  // Evidence request: maximize evidence layer
+  evidence: { p: 0.05, s: 0.08, r: 0.12, e: 0.75 },
+  // General: balanced allocation
+  general:  { p: 0.14, s: 0.32, r: 0.32, e: 0.22 },
+};
+
+function toLayerCaps(nominalTokenBudget: number, safetyFactor: number, intent: ContextIntent = 'general'): LayerCaps {
   const nominalChars = Math.max(0, Math.floor(nominalTokenBudget * 4));
   const total = Math.max(200, Math.floor(nominalChars * Math.max(0.1, Math.min(1, safetyFactor))));
-  const principles = Math.max(80, Math.floor((560 / BASE_CHAR_BUDGET) * total));
-  const state = Math.max(120, Math.floor((1260 / BASE_CHAR_BUDGET) * total));
-  const recent = Math.max(120, Math.floor((1260 / BASE_CHAR_BUDGET) * total));
-  const evidence = Math.max(80, Math.floor((840 / BASE_CHAR_BUDGET) * total));
+  const profile = BUDGET_PROFILES[intent];
+  const principles = Math.max(80, Math.floor(profile.p * total));
+  const state = Math.max(120, Math.floor(profile.s * total));
+  const recent = Math.max(120, Math.floor(profile.r * total));
+  const evidence = Math.max(80, Math.floor(profile.e * total));
   return { total, principles, state, recent, evidence };
 }
 
@@ -331,6 +372,13 @@ function defaultContextState(now: Date): ContextPackState {
       recovery_flag: false,
       window_days: 7,
     },
+    sleep_daily_log: [],
+    sleep_debt_hours: 0,
+    last_completed_session: {
+      date: null,
+      session_id: null,
+    },
+    exercise_log: [],
     lifts: {},
     last_prescription: {
       date: null,
@@ -455,6 +503,64 @@ function buildContextStateFromLifehack(paths: ContextPackPaths, now: Date): Cont
             : 7,
       };
     }
+    // Parse sleep_daily_log and compute debt
+    if (Array.isArray(lifehack.sleep_daily_log)) {
+      const log: SleepDailyEntry[] = [];
+      for (const entry of lifehack.sleep_daily_log) {
+        if (!looksLikeRecord(entry)) continue;
+        if (typeof entry.date !== 'string') continue;
+        if (typeof entry.hours !== 'number') continue;
+        log.push({
+          date: entry.date,
+          hours: Math.max(0, entry.hours),
+          quality: typeof entry.quality === 'number' ? Math.max(0, Math.min(5, entry.quality)) : 0,
+        });
+      }
+      // Keep last 21 days only
+      state.sleep_daily_log = log.slice(-21);
+    }
+    if (typeof lifehack.sleep_debt_hours === 'number') {
+      state.sleep_debt_hours = Math.max(0, lifehack.sleep_debt_hours);
+    }
+
+    // Parse last_completed_session
+    if (looksLikeRecord(lifehack.last_completed_session)) {
+      state.last_completed_session = {
+        date: typeof lifehack.last_completed_session.date === 'string'
+          ? lifehack.last_completed_session.date : null,
+        session_id: typeof lifehack.last_completed_session.session_id === 'string'
+          ? lifehack.last_completed_session.session_id : null,
+      };
+    }
+
+    // Parse exercise_log (keep last 60 entries — ~2 weeks of 4 sessions x ~4 lifts)
+    if (Array.isArray(lifehack.exercise_log)) {
+      const log: ExerciseLogEntry[] = [];
+      for (const entry of lifehack.exercise_log) {
+        if (!looksLikeRecord(entry)) continue;
+        if (typeof entry.date !== 'string' || typeof entry.lift_id !== 'string') continue;
+        const sets: ExerciseSetEntry[] = [];
+        if (Array.isArray(entry.sets)) {
+          for (const s of entry.sets) {
+            if (!looksLikeRecord(s)) continue;
+            sets.push({
+              reps: typeof s.reps === 'number' ? s.reps : 0,
+              kg: typeof s.kg === 'number' ? s.kg : 0,
+              rir: typeof s.rir === 'number' ? s.rir : 0,
+            });
+          }
+        }
+        log.push({
+          date: entry.date,
+          session: typeof entry.session === 'string' ? entry.session : '',
+          lift_id: entry.lift_id,
+          sets,
+          form_score: typeof entry.form_score === 'number' ? entry.form_score : 0,
+        });
+      }
+      state.exercise_log = log.slice(-60);
+    }
+
     if (looksLikeRecord(lifehack.lifts)) {
       const lifts: ContextPackState['lifts'] = {};
       for (const [liftId, value] of Object.entries(lifehack.lifts)) {
@@ -726,6 +832,41 @@ function compactStateForCap(state: ContextPackState, cap: number): string {
   let serialized = stringify();
   if (serialized.length <= cap) return serialized;
 
+  // Phase 1: Trim exercise_log to last 20 entries, then sets detail
+  if (clone.exercise_log && clone.exercise_log.length > 20) {
+    clone.exercise_log = clone.exercise_log.slice(-20);
+    serialized = stringify();
+    if (serialized.length <= cap) return serialized;
+  }
+  // Strip individual set details, keep summary
+  for (const entry of clone.exercise_log || []) {
+    if (entry.sets.length > 0) {
+      const totalReps = entry.sets.reduce((sum, s) => sum + s.reps, 0);
+      const avgKg = entry.sets.reduce((sum, s) => sum + s.kg, 0) / entry.sets.length;
+      entry.sets = [{ reps: totalReps, kg: Math.round(avgKg), rir: entry.sets[0].rir }];
+    }
+  }
+  serialized = stringify();
+  if (serialized.length <= cap) return serialized;
+
+  // Phase 2: Trim sleep_daily_log to last 7 days
+  if (clone.sleep_daily_log && clone.sleep_daily_log.length > 7) {
+    clone.sleep_daily_log = clone.sleep_daily_log.slice(-7);
+    serialized = stringify();
+    if (serialized.length <= cap) return serialized;
+  }
+
+  // Phase 3: Drop exercise_log entirely (sleep_debt_hours and last_completed_session survive)
+  if (clone.exercise_log) clone.exercise_log = [];
+  serialized = stringify();
+  if (serialized.length <= cap) return serialized;
+
+  // Phase 4: Drop sleep_daily_log (sleep_debt_hours still carries the computed value)
+  if (clone.sleep_daily_log) clone.sleep_daily_log = [];
+  serialized = stringify();
+  if (serialized.length <= cap) return serialized;
+
+  // Original compaction: strip lift detail
   for (const lift of Object.values(clone.lifts)) {
     lift.last_reason = '';
     lift.last_updated_at = null;
@@ -887,7 +1028,8 @@ function buildContextPackByPaths(
 ): ContextPackBuildResult {
   const config = getBuildOptions(options);
   const diagnostics: string[] = [];
-  const caps = toLayerCaps(config.nominalTokenBudget, config.safetyFactor);
+  const intent = inferIntent(prompt);
+  const caps = toLayerCaps(config.nominalTokenBudget, config.safetyFactor, intent);
 
   if (!config.enabled) {
     return {
@@ -923,7 +1065,6 @@ function buildContextPackByPaths(
     config.recentTtlDays,
     diagnostics,
   );
-  const intent = inferIntent(prompt);
   const recentSelected = selectRecentEntries(parsedRecent, intent);
   const recent = fitRecentText(recentSelected, caps.recent);
 
@@ -991,9 +1132,13 @@ function readRecentFromLifehackLogs(
         toIsoOrNull(parsed.ts || parsed.timestamp || parsed.created_at) || nowIso(now);
       const domain = (() => {
         const text = JSON.stringify(parsed).toLowerCase();
-        if (/sleep_h|sleep_q|caffeine|수면|readiness/.test(text)) return 'sleep';
+        if (/sleep_h|sleep_q|caffeine|sleep_posture|수면|취침|잠|readiness/.test(text)) return 'sleep';
         if (/lift|reps|rir|form|pain|workout|중량|세트|반복/.test(text)) return 'training';
-        if (/stress|winddown|recovery|회복/.test(text)) return 'recovery';
+        if (
+          /stress|winddown|recovery|회복|water_ml|\bwater\b|hydration|수분|sugar_g|당류|설탕|sodium_mg|나트륨|염분|posture|자세|sit_breaks|앉아|sitting|walk|걷/.test(text)
+        ) {
+          return 'recovery';
+        }
         return 'system';
       })();
       const tag = (() => {

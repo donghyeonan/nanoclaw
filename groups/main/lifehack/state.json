@@ -61,6 +61,13 @@
     "avg_quality": null,
     "recovery_flag": false
   },
+  "sleep_daily_log": [],
+  "sleep_debt_hours": 0,
+  "last_completed_session": {
+    "date": null,
+    "session_id": null
+  },
+  "exercise_log": [],
   "last_prescription": {
     "date": null,
     "session": null,

@@ -12,12 +12,14 @@ This runbook configures NanoClaw as a guided life coach loop with two daily chec
 ## Command Contract (plain text)
 
 ```text
-LH morning sleep_h=6.8 sleep_q=3 soreness=2 readiness=4
+LH morning sleep_h=6.8 sleep_q=3 soreness=2 readiness=4 water_ml=1800 sleep_posture=left
 LH workout lift=bench_press load=80 sets=3 reps=6,6,5 rir=1 form=4 pain=0
-LH evening caffeine_cutoff=15:00 stress=3 winddown=done
+LH evening caffeine_cutoff=15:00 stress=3 winddown=done water_ml=2200 sugar_g=22 sodium_mg=1800 sit_breaks=6 sleep_posture=supine
 LH plan
 LH review week
 ```
+
+Optional lifestyle fields (`water_ml`, `sugar_g`, `sodium_mg`, `sit_breaks`, `sleep_posture`) are non-blocking. Record when present; skip when absent.
 
 ## Files
 

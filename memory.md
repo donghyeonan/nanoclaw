@@ -9,12 +9,15 @@ Update when decisions become long-lived and likely to matter in future tasks.
 - Prioritize evidence-based responses and operational reliability.
 - Exercise coaching default (program docs): fixed `+5kg` progression for primary barbell compounds, gated by two-session pass criteria (rep/RIR/technique) and form-first safety rollback.
 - LifeHack v1 operational loop: Exercise+Sleep dual coaching with guided 2-touch cadence (08:00 plan, 21:30 review), hybrid chat input, and file-backed state/logs.
+- Conversational coaching default: event-triggered one-line lifestyle nudges (no standalone push), max one topic per response, 48h same-topic cooldown.
 
 ## Architecture Decisions (Current)
 
 1. Runtime policy:
-   - Primary provider: `codex`
-   - Fallback provider: `claude`
+   - Default provider now follows local deployment mode:
+     - Current local server default: `claude` (OAuth)
+     - `codex` remains optional/available path
+   - Fallback provider remains configurable per group/container config
    - Fallback requires explicit user confirmation (no automatic fallback)
 2. Auth policy:
    - OAuth-only operational mode
@@ -22,6 +25,9 @@ Update when decisions become long-lived and likely to matter in future tasks.
 3. Search policy:
    - Default `health_only`
    - Codex path supports search toggling; graceful degrade to local-reference mode if search flag unsupported
+   - Codex CLI compatibility mode: if `--ask-for-approval` is unsupported, retry without it; guard stdin `EPIPE` to avoid service crash loops.
+   - Runtime now caches `--ask-for-approval` support in-process and skips probe retries once unsupported is learned (reduces per-message latency/noise).
+   - Conversational nudge cooldown state persisted in `router_state` per chat using `health_nudge_cooldown:<chatJid>` JSON map
 4. Evidence policy:
    - Use `reference/*.md` + literature/web traces
    - Keep source traceability available for follow-up requests
@@ -70,4 +76,4 @@ Update when decisions become long-lived and likely to matter in future tasks.
 
 ## Last Updated
 
-- 2026-02-25
+- 2026-02-26
